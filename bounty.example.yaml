@@ -1,0 +1,61 @@
+# Example model bounty specification file.
+# Live files live at: models/<org>/<model-slug>/bounty.yaml
+# Maintained exclusively on `main` (contributor PRs must only touch `targets/<target>/`).
+
+version: 1
+
+# Upserts `ConfiguredModel` and populates `Bounty.configured_model` + `Bounty.weights_uri`.
+model:
+  name: llama-3.1-8b-instruct
+  weights_uri: meta-llama/Llama-3.1-8B-Instruct
+  architecture: LlamaForCausalLM        # core.choices.ModelArchitecture
+  hf_model_type: llama                  # core.choices.HFModelType
+  family: llama                         # core.choices.ModelFamily
+  quantization: none                    # core.choices.QuantizationMethod
+  parameter_count_b: 8.03
+  max_context_length: 131072
+  minimum_vram_gb: 16
+  type: text                            # core.choices.ModelType
+
+# Each entry maps 1:1 to a Django `Bounty` row.
+bounties:
+  - slug: llama-3.1-8b-tt-wormhole
+    type: royalty                       # `royalty` | `payout`
+    royalty_percent: 5.00               # optional when type == royalty
+    # reward_usd: 500.00                # required (> 0) when type == payout
+    github_issue_number: 12             # GitHub Issue tracking this bounty in basalt-compute/registry
+    engine: tt_metal                    # core.choices.InferenceEngine
+    compute_backend: tt_metal           # core.choices.AcceleratorComputeBackend
+    accelerator_family: wormhole        # core.choices.AcceleratorFamily
+    cpu_architecture: amd64             # core.choices.CPUArchitecture
+    target_dir: targets/tenstorrent-wormhole-tt_metal
+    status: open                        # `open` | `in_review` | `completed` | `cancelled`
+
+    # Paired per-hardware accelerator, chip count, and performance thresholds.
+    targets:
+      - accelerator: Wormhole-n300      # core.choices.AcceleratorName
+        count: 1
+        performance:
+          min_throughput_tokens_per_sec: 40.0
+          max_latency_ms: 50.0
+          max_ttft_ms: 120.0
+          batch_size: 1
+          input_tokens: 512
+          output_tokens: 128
+
+      - accelerator: Wormhole-n150
+        count: 2
+        performance:
+          min_throughput_tokens_per_sec: 30.0
+          max_latency_ms: 70.0
+          max_ttft_ms: 150.0
+          batch_size: 1
+          input_tokens: 512
+          output_tokens: 128
+
+    parity_config:
+      rtol: 0.01
+      atol: 0.01
+      reference_hardware: H100-80GB
+      sanity_prompts:
+        - "Explain attention sinks in transformer models."

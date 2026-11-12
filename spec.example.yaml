@@ -1,0 +1,52 @@
+# Example overlay specification file for a model bounty target submission.
+# Live files live at: models/<org>/<model-slug>/targets/<vendor>-<accelerator>-<engine>/spec.yaml
+# Contributor PRs must only modify files under their target directory (`targets/<target>/`).
+
+version: 1
+
+# Optional base engine version pin matching an active verified base RegistryImage (`images.yaml`)
+# for the bounty's `(engine, compute_backend, cpu_architecture)`.
+# Omit to target the active base image matching the bounty.
+engine_version: "0.25.0"
+
+# `engine`: inherits the base image ENTRYPOINT, puts `server/` on PYTHONPATH, and installs
+#           `server/pyproject.toml` (`--no-deps --no-build-isolation`) if present.
+# `custom_server`: sets fixed ENTRYPOINT `["python3", "-m", "server.main"]`; must serve
+#                  OpenAI-compatible HTTP endpoints + `GET /health` -> 200 on `port`.
+entrypoint_mode: engine
+
+# `python`: pure-Python / plugin / Triton / TT-NN overlay packaged via `server/`.
+# `native`: reserved for compiled C++/CUDA/HIP extensions built via `server/pyproject.toml`.
+build_mode: python
+
+# Primary HTTP port exposed (`RegistryImage.default_exposed_port`).
+port: 8000
+
+# Container CMD arguments (`RegistryImage.default_container_args`).
+# Discrete tokens only (no inline shell commands). Supports:
+# `{weights_uri}`, `{tensor_parallel_size}`, `{model_name}`, `{exposed_port}`
+args:
+  - --model
+  - "{weights_uri}"
+  - --tensor-parallel-size
+  - "{tensor_parallel_size}"
+  - --port
+  - "{exposed_port}"
+  - --max-model-len
+  - "8192"
+
+# Supported `core.choices.QuantizationMethod` values (`RegistryImage.supported_quantizations`).
+quantizations:
+  - none
+
+# Launch overrides mapped 1:1 to `CompatibilityLaunchMetadata` (`ModelImageCompatibility.metadata`).
+# Control plane reserves `MESH_DEVICE`, `TT_SUPPORTED_DEVICES`, `WEIGHTS_URI`, `HF_TOKEN`,
+# `HUGGING_FACE_HUB_TOKEN`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, and `PYTHONPATH`.
+supported_devices:
+  - N150
+  - N300
+env_vars:
+  TT_MM_OPT: "1"
+
+# Optional extra PyPI packages layered onto the base image (strictly pinned versions).
+pip_packages: []
