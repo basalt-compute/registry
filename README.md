@@ -1,14 +1,14 @@
 # Basalt Model Registry
 
-The open-source model bring-up and optimization registry for running open-weights AI models on alternative and open silicon architectures.
+The open-source model bring-up and optimization registry for running open-weights AI models on **non-CUDA** and alternative silicon architectures.
 
 ---
 
 ## Overview
 
-Modern open-weights models often lack first-class serving support, optimized operator paths, or validated runtime configurations on non-CUDA accelerators.
+Modern open-weights models already run out of the box on standard NVIDIA CUDA stacks (`vllm` / `sglang`), but often lack first-class serving support, optimized operator paths, or validated runtime configurations on non-CUDA accelerators.
 
-The Basalt Model Registry organizes model-specific bring-up packages, runtime configurations, and thin inference image overlays (`<model>/<hardware>`) so verified models can be built, benchmarked on real hardware, and deployed reproducibly on Basalt.
+The Basalt Model Registry organizes model-specific bring-up packages, runtime configurations, and thin inference image overlays (`<model>/<hardware>`) so verified non-CUDA models can be built, scanned, benchmarked on real silicon via CI, and deployed reproducibly on Basalt.
 
 ---
 
@@ -17,20 +17,24 @@ The Basalt Model Registry organizes model-specific bring-up packages, runtime co
 Each accelerator backend documents its architecture specifications, memory constraints, and deployment topology:
 
 * [**Tenstorrent**](accelerators/tenstorrent/INFO.md) — TT-Metal / TT-NN and vLLM bring-up targets for Wormhole and Blackhole silicon.
-* [**AMD Instinct**](accelerators/amd/INFO.md) — ROCm / vLLM / SGLang targets for CDNA architectures (MI300X / MI325X).
+* [**AMD Instinct**](accelerators/amd/INFO.md) — ROCm / vLLM / SGLang targets for CDNA architectures (`MI300X` / `MI325X`).
 * [**Apple Silicon**](accelerators/mlx/INFO.md) — MLX and Metal unified-memory inference targets.
 * [**Groq**](accelerators/groq/INFO.md) — Deterministic graph compilation profiles and multi-chip placement recipes.
-* [**NVIDIA**](accelerators/nvidia/INFO.md) — Reference CUDA baselines used for numerical parity and latency/throughput comparison.
+* [**NVIDIA (Reference Baseline Only)**](accelerators/nvidia/INFO.md) — Reference CUDA baselines (`H100` / `B200`) used strictly for numerical parity and efficiency comparison (CUDA bring-ups are not bounty targets).
 
 ---
 
-## Model Bounties & Verification
+## Model Bounties & CI Verification
 
-Basalt partners with systems and ML engineers to expand verified model coverage across supported hardware:
+1. **Targeted Bounties:** Open bounties are tracked as GitHub Issues paired with each model's `models/<org>/<model>/bounty.yaml` specification (see [`bounty.example.yaml`](bounty.example.yaml)) defining non-CUDA target hardware, chip counts, numerical parity tolerances, and latency/throughput gates.
+2. **Managed Overlay Wrapping:** Contributors submit target-specific configurations and thin serving/patch code under `models/<org>/<model>/targets/<target>/`. Basalt's trusted CI pipeline wraps the submission onto a digest-pinned base inference image rather than accepting arbitrary Dockerfiles.
+3. **Trusted GitHub Actions Verification & Royalties:** Maintainer-triggered `/verify` runs [`.github/workflows/verify-bounty.yml`](.github/workflows/verify-bounty.yml) strictly from `main` at a speculative merge commit, scans overlays with Trivy, executes sanity/parity/throughput checks on isolated non-CUDA hardware runners, reports HMAC-signed results back to Basalt, merges the PR onto `main`, and publishes an immutable `@sha256` digest attributed to the contributor's Basalt Developer account.
 
-1. **Targeted Bounties:** Open bounties are tracked as GitHub Issues paired with each model's `models/<org>/<model>/bounty.yaml` specification (see [`bounty.example.yaml`](bounty.example.yaml)) defining target hardware, chip counts, numerical parity tolerances, and latency/throughput gates.
-2. **Managed Overlay Wrapping:** Contributors submit target-specific configurations and thin serving/patch code under `models/<org>/<model>/targets/<target>/`. Basalt's verification pipeline wraps the submission onto a pinned base inference image rather than accepting arbitrary Dockerfiles.
-3. **Hardware Verification & Royalties:** Maintainer-triggered verification runs build the candidate image, execute parity and performance benchmarks against HuggingFace weights on target `HardwareMatrix` silicon, land a signed merge on `main`, and publish an immutable image digest attributed to the contributor's Basalt Developer account.
+---
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the repository threat model, fork-PR workflow isolation, container runtime hardening, and responsible disclosure guidelines.
 
 ---
 
@@ -38,6 +42,11 @@ Basalt partners with systems and ML engineers to expand verified model coverage 
 
 ```text
 registry/
+├── .github/
+│   ├── CODEOWNERS                     # Maintainer protection for CI workflows and bounty specs
+│   ├── scripts/                       # Overlay extraction, hardware probe, and HMAC callback scripts
+│   └── workflows/
+│       └── verify-bounty.yml          # Trusted main-branch CI build, Trivy scan & hardware verify
 ├── accelerators/                      # Hardware architecture and topology reference docs
 │   ├── tenstorrent/INFO.md
 │   ├── amd/INFO.md
@@ -55,6 +64,7 @@ registry/
 ├── bounty.example.yaml                # Reference template for `models/<org>/<model>/bounty.yaml`
 ├── spec.example.yaml                  # Reference template for `targets/<target>/spec.yaml`
 ├── CONTRIBUTING.md                    # Submission rules, linking GitHub, and verification workflow
+├── SECURITY.md                        # CI isolation, container hardening, and disclosure policy
 └── README.md
 ```
 
@@ -62,4 +72,4 @@ registry/
 
 ## Getting Started
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [`bounty.example.yaml`](bounty.example.yaml) before opening a submission PR.
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [`bounty.example.yaml`](bounty.example.yaml) before opening a submission PR.

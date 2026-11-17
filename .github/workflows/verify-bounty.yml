@@ -1,0 +1,382 @@
+name: Verify Bounty Submission
+
+on:
+  workflow_dispatch:
+    inputs:
+      submission_id:
+        required: true
+        type: string
+      bounty_slug:
+        required: true
+        type: string
+      pr_number:
+        required: true
+        type: string
+      speculative_merge_sha:
+        required: true
+        type: string
+      target_path:
+        required: true
+        type: string
+      candidate_image_tag:
+        required: true
+        type: string
+      verification_plan_json:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      candidate_repository: ${{ steps.meta.outputs.candidate_repository }}
+      candidate_digest: ${{ steps.build.outputs.digest }}
+      matrix: ${{ steps.prepare.outputs.matrix }}
+    steps:
+      - name: Checkout trusted main workflow scripts
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Validate workflow inputs and resolve OCI repository
+        id: meta
+        env:
+          OCI_REPO_VAR: ${{ vars.OCI_REGISTRY_REPOSITORY }}
+          SUBMISSION_ID: ${{ inputs.submission_id }}
+          SPECULATIVE_SHA: ${{ inputs.speculative_merge_sha }}
+          CANDIDATE_TAG: ${{ inputs.candidate_image_tag }}
+          TARGET_PATH: ${{ inputs.target_path }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, uuid
+
+          uuid.UUID(os.environ["SUBMISSION_ID"])
+          sha = os.environ["SPECULATIVE_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise ValueError(f"Invalid speculative_merge_sha: {sha!r}")
+
+          tag = os.environ["CANDIDATE_TAG"]
+          if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", tag):
+              raise ValueError(f"Invalid candidate_image_tag: {tag!r}")
+
+          target_parts = pathlib.PurePosixPath(os.environ["TARGET_PATH"].strip("/")).parts
+          if (
+              len(target_parts) < 5
+              or target_parts[0] != "models"
+              or "targets" not in target_parts
+              or any(p in ("", ".", "..") for p in target_parts)
+          ):
+              raise ValueError(f"Invalid target_path: {os.environ['TARGET_PATH']!r}")
+
+          repo = (os.environ.get("OCI_REPO_VAR") or "").strip() or "basaltcompute/models"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"candidate_repository={repo}\n")
+          PY
+
+      - name: Download speculative merge tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SPECULATIVE_SHA: ${{ inputs.speculative_merge_sha }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${GH_REPO}/tarball/${SPECULATIVE_SHA}" \
+            -o /tmp/overlay.tar.gz
+
+      - name: Extract target/server and render Dockerfile
+        id: prepare
+        env:
+          PLAN_JSON: ${{ inputs.verification_plan_json }}
+          TARGET_PATH: ${{ inputs.target_path }}
+          BOUNTY_SLUG: ${{ inputs.bounty_slug }}
+          COMMIT_SHA: ${{ inputs.speculative_merge_sha }}
+        run: |
+          python3 .github/scripts/prepare_overlay.py \
+            --tarball /tmp/overlay.tar.gz \
+            --target-path "$TARGET_PATH" \
+            --bounty-slug "$BOUNTY_SLUG" \
+            --commit-sha "$COMMIT_SHA" \
+            --plan-json "$PLAN_JSON" \
+            --out-dir /tmp/build-context \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Log in to OCI registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.OCI_REGISTRY_HOST || '' }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push candidate overlay image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: /tmp/build-context
+          file: /tmp/build-context/Dockerfile
+          platforms: ${{ steps.prepare.outputs.platform }}
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.candidate_repository }}:${{ inputs.candidate_image_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan overlay context for secrets and misconfigurations
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: /tmp/build-context
+          severity: CRITICAL,HIGH
+          scanners: vuln,secret,misconfig
+          exit-code: "1"
+
+      - name: Scan built image libraries for fixed critical vulnerabilities
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.candidate_repository }}@${{ steps.build.outputs.digest }}
+          severity: CRITICAL
+          scanners: vuln
+          pkg-types: library
+          ignore-unfixed: true
+          exit-code: "1"
+
+  verify-hardware:
+    needs: build-and-scan
+    runs-on: ${{ matrix.target.runner_labels }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.build-and-scan.outputs.matrix).include }}
+    steps:
+      - name: Checkout trusted verification runner script
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Log in to OCI registry (read-only pull credentials if configured)
+        if: secrets.DOCKERHUB_PULL_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.OCI_REGISTRY_HOST || '' }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PULL_TOKEN }}
+
+      - name: Start candidate container on target hardware
+        env:
+          VERIFICATION_PLAN_JSON: ${{ inputs.verification_plan_json }}
+          TARGET_COUNT: ${{ matrix.target.count }}
+          TARGET_DEVICE_FLAGS: ${{ matrix.target.device_flags }}
+          TARGET_DEFAULT_ENV_JSON: ${{ matrix.target.default_env_json }}
+          CANDIDATE_IMAGE: ${{ needs.build-and-scan.outputs.candidate_repository }}@${{ needs.build-and-scan.outputs.candidate_digest }}
+          SUBMISSION_ID: ${{ inputs.submission_id }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, socket, subprocess, uuid
+
+          sub_id = str(uuid.UUID(os.environ["SUBMISSION_ID"]))
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+              sock.bind(("127.0.0.1", 0))
+              host_port = sock.getsockname()[1]
+
+          plan = json.loads(os.environ["VERIFICATION_PLAN_JSON"])
+          container_port = int(plan.get("port", 8000))
+          meta = plan.get("compatibility_metadata") or {}
+
+          reserved_keys = {
+              "MESH_DEVICE",
+              "TT_SUPPORTED_DEVICES",
+              "WEIGHTS_URI",
+              "HF_TOKEN",
+              "HUGGING_FACE_HUB_TOKEN",
+              "LD_PRELOAD",
+              "LD_LIBRARY_PATH",
+              "PYTHONPATH",
+              "PYTHONSTARTUP",
+              "PYTHONHOME",
+              "PORT",
+          }
+          reserved_prefixes = (
+              "BASALT_",
+              "GITHUB_",
+              "ACTIONS_",
+              "DOCKER_",
+              "OCI_",
+              "AWS_",
+              "GOOGLE_",
+          )
+          env_vars = {}
+          for k, v in (meta.get("env_vars") or {}).items():
+              upper = str(k).upper()
+              if upper in reserved_keys or upper.startswith(reserved_prefixes):
+                  continue
+              env_vars[str(k)] = str(v)
+
+          env_vars.update(json.loads(os.environ.get("TARGET_DEFAULT_ENV_JSON") or "{}"))
+          env_vars["WEIGHTS_URI"] = str(plan["weights_uri"])
+          env_vars["PORT"] = str(container_port)
+          if meta.get("supported_devices"):
+              env_vars["TT_SUPPORTED_DEVICES"] = ",".join(meta["supported_devices"])
+          if os.environ.get("HF_TOKEN"):
+              env_vars["HF_TOKEN"] = os.environ["HF_TOKEN"]
+
+          env_flags = []
+          for k, v in env_vars.items():
+              env_flags.extend(["-e", f"{k}={v}"])
+
+          raw_args = list(plan.get("args") or [])
+          if not raw_args and plan.get("entrypoint_mode", "engine") == "engine":
+              raw_args = ["--model", str(plan["weights_uri"])]
+          args = [
+              str(a).replace("{weights_uri}", str(plan["weights_uri"]))
+                    .replace("{tensor_parallel_size}", os.environ["TARGET_COUNT"])
+                    .replace("{exposed_port}", str(container_port))
+              for a in raw_args
+          ]
+          device_flags = os.environ["TARGET_DEVICE_FLAGS"].split()
+          sec_flags = ["--pids-limit=512"]
+          if "--privileged" not in device_flags:
+              sec_flags.extend(["--cap-drop=ALL", "--security-opt=no-new-privileges"])
+
+          container_name = f"basalt-ci-{sub_id}"
+          cmd = [
+              "docker", "run", "-d", "--rm",
+              "--name", container_name,
+              "--ipc=host",
+              *device_flags,
+              *sec_flags,
+              "-p", f"127.0.0.1:{host_port}:{container_port}",
+              *env_flags,
+              os.environ["CANDIDATE_IMAGE"],
+              *args,
+          ]
+          subprocess.run(cmd, check=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"BASALT_CI_HOST_PORT={host_port}\n")
+              fh.write(f"BASALT_CI_CONTAINER_NAME={container_name}\n")
+          PY
+
+      - name: Run sanity, parity, and benchmark checks
+        env:
+          VERIFICATION_PLAN_JSON: ${{ inputs.verification_plan_json }}
+          PERF_JSON: ${{ matrix.target.performance_json }}
+          TARGET_ACCEL: ${{ matrix.target.accelerator }}
+          TARGET_COUNT: ${{ matrix.target.count }}
+        run: |
+          mkdir -p /tmp/ci-results
+          python3 - <<'PY'
+          import json, os, subprocess
+          plan = json.loads(os.environ["VERIFICATION_PLAN_JSON"])
+          port = int(os.environ["BASALT_CI_HOST_PORT"])
+          accel = os.environ["TARGET_ACCEL"]
+          count = os.environ["TARGET_COUNT"]
+          subprocess.run([
+              "python3", ".github/scripts/verify_model.py",
+              "--endpoint", f"http://127.0.0.1:{port}",
+              "--accelerator", accel,
+              "--count", count,
+              "--weights-uri", str(plan["weights_uri"]),
+              "--parity-json", json.dumps(plan.get("parity_config") or {}),
+              "--performance-json", os.environ["PERF_JSON"],
+              "--out-file", f"/tmp/ci-results/{accel}-{count}.json",
+          ], check=True)
+          PY
+
+      - name: Capture candidate logs on failure
+        if: failure()
+        env:
+          CONTAINER_NAME: ${{ env.BASALT_CI_CONTAINER_NAME }}
+          SUBMISSION_ID: ${{ inputs.submission_id }}
+          TARGET_ACCEL: ${{ matrix.target.accelerator }}
+          TARGET_COUNT: ${{ matrix.target.count }}
+        run: |
+          mkdir -p /tmp/ci-results
+          NAME="${CONTAINER_NAME:-basalt-ci-${SUBMISSION_ID}}"
+          docker logs --tail 200 "$NAME" \
+            > "/tmp/ci-results/${TARGET_ACCEL}-${TARGET_COUNT}.log" 2>&1 || true
+
+      - name: Stop candidate container and scrub pull credentials
+        if: always()
+        env:
+          CONTAINER_NAME: ${{ env.BASALT_CI_CONTAINER_NAME }}
+          SUBMISSION_ID: ${{ inputs.submission_id }}
+          OCI_HOST: ${{ vars.OCI_REGISTRY_HOST }}
+          HAS_PULL_TOKEN: ${{ secrets.DOCKERHUB_PULL_TOKEN != '' }}
+        run: |
+          NAME="${CONTAINER_NAME:-basalt-ci-${SUBMISSION_ID}}"
+          docker rm -f "$NAME" >/dev/null 2>&1 || true
+          if [ "$HAS_PULL_TOKEN" = "true" ]; then
+            if [ -n "$OCI_HOST" ]; then
+              docker logout "$OCI_HOST" >/dev/null 2>&1 || true
+            else
+              docker logout >/dev/null 2>&1 || true
+            fi
+          fi
+
+      - name: Upload target metrics artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.target.accelerator }}-${{ matrix.target.count }}
+          path: /tmp/ci-results/*
+          if-no-files-found: ignore
+
+  callback:
+    needs: [build-and-scan, verify-hardware]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout callback script
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download hardware metrics artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/all-results
+
+      - name: Post signed verification callback to Basalt
+        env:
+          BASALT_CALLBACK_URL: ${{ secrets.BASALT_API_URL }}/api/webhooks/verification
+          BASALT_VERIFICATION_WEBHOOK_SECRET: ${{ secrets.BASALT_VERIFICATION_WEBHOOK_SECRET }}
+          BUILD_RESULT: ${{ needs.build-and-scan.result }}
+          VERIFY_RESULT: ${{ needs.verify-hardware.result }}
+          SUBMISSION_ID: ${{ inputs.submission_id }}
+          SPECULATIVE_SHA: ${{ inputs.speculative_merge_sha }}
+          CANDIDATE_REPO: ${{ needs.build-and-scan.outputs.candidate_repository }}
+          CANDIDATE_TAG: ${{ inputs.candidate_image_tag }}
+          CANDIDATE_DIGEST: ${{ needs.build-and-scan.outputs.candidate_digest }}
+        run: |
+          PASSED="false"
+          REASON=""
+          if [ "$BUILD_RESULT" = "success" ] && [ "$VERIFY_RESULT" = "success" ]; then
+            PASSED="true"
+          else
+            REASON="build-and-scan=${BUILD_RESULT}, verify-hardware=${VERIFY_RESULT}"
+          fi
+          python3 .github/scripts/post_callback.py \
+            --submission-id "$SUBMISSION_ID" \
+            --speculative-sha "$SPECULATIVE_SHA" \
+            --candidate-repo "$CANDIDATE_REPO" \
+            --candidate-tag "$CANDIDATE_TAG" \
+            --candidate-digest "$CANDIDATE_DIGEST" \
+            --passed "$PASSED" \
+            --failure-reason "$REASON" \
+            --results-dir /tmp/all-results

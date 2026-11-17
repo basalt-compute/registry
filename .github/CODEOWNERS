@@ -1,0 +1,11 @@
+# Protects trusted CI workflows, repo governance, and maintainer-owned bounty definitions.
+# Confirm `@basalt-compute/maintainers` matches your GitHub org team slug before enabling branch protection.
+
+/.github/                 @basalt-compute/maintainers
+/SECURITY.md              @basalt-compute/maintainers
+/CONTRIBUTING.md          @basalt-compute/maintainers
+/README.md                @basalt-compute/maintainers
+/bounty.example.yaml      @basalt-compute/maintainers
+/spec.example.yaml        @basalt-compute/maintainers
+/accelerators/            @basalt-compute/maintainers
+/models/**/bounty.yaml    @basalt-compute/maintainers

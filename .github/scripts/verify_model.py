@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Runs readiness wait, sanity/parity checks, and streaming SSE benchmark against localhost."""
+
+import argparse
+import http.client
+import json
+import math
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+
+def _http_json(
+    base_url: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    timeout: float = 120.0,
+) -> tuple[int, bytes]:
+    parsed = urlsplit(base_url)
+    conn = http.client.HTTPConnection(
+        parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=timeout
+    )
+    try:
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        encoded = json.dumps(body).encode("utf-8") if body is not None else None
+        conn.request(method, path, body=encoded, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def wait_ready(endpoint: str, timeout_s: float = 1800.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    last_err = "not reachable"
+    while True:
+        for path in ("/health", "/v1/models"):
+            try:
+                status, _ = _http_json(endpoint, "GET", path, timeout=10.0)
+                if status == 200:
+                    return
+                last_err = f"HTTP {status} on {path}"
+                if path == "/health" and status != 404:
+                    break
+            except (OSError, http.client.HTTPException) as exc:
+                last_err = str(exc)
+                break
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Model container did not become ready ({last_err})")
+        time.sleep(3.0)
+
+
+def resolve_model_id(endpoint: str, fallback: str) -> str:
+    try:
+        status, raw = _http_json(endpoint, "GET", "/v1/models", timeout=15.0)
+        if status == 200:
+            data = json.loads(raw.decode("utf-8")).get("data") or []
+            if data and data[0].get("id"):
+                return str(data[0]["id"]).strip()
+    except OSError, http.client.HTTPException, ValueError:
+        pass
+    return fallback
+
+
+def _completion_requests(
+    model_id: str,
+    prompt: str,
+    max_tokens: int,
+    *,
+    stream: bool,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Builds ordered OpenAI `/v1/completions` -> `/v1/chat/completions` payloads."""
+    base: dict[str, Any] = {
+        "model": model_id,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "seed": 42,
+    }
+    if stream:
+        extra = {"stream": True, "stream_options": {"include_usage": True}}
+        comp_payload = {**base, "prompt": prompt, **extra}
+        chat_payload = {
+            **base,
+            "messages": [{"role": "user", "content": prompt}],
+            **extra,
+        }
+    else:
+        comp_payload = {**base, "prompt": prompt, "logprobs": 5}
+        chat_payload = {
+            **base,
+            "messages": [{"role": "user", "content": prompt}],
+            "logprobs": True,
+            "top_logprobs": 5,
+        }
+    return [
+        ("/v1/completions", comp_payload),
+        ("/v1/chat/completions", chat_payload),
+    ]
+
+
+def _extract_sample(payload: dict[str, Any]) -> tuple[str, list[float], int]:
+    choice = (payload.get("choices") or [{}])[0]
+    msg = choice.get("message")
+    text = str(msg.get("content") or "") if msg else str(choice.get("text") or "")
+    lps: list[float] = []
+    lp_block = choice.get("logprobs") or {}
+    for val in lp_block.get("token_logprobs") or []:
+        if val is not None:
+            lps.append(float(val))
+    for item in lp_block.get("content") or []:
+        if item.get("logprob") is not None:
+            lps.append(float(item["logprob"]))
+    usage = payload.get("usage") or {}
+    tokens = int(usage.get("completion_tokens") or 0)
+    if tokens <= 0 and text.strip():
+        tokens = max(1, len(text.split()))
+    return text, lps, tokens
+
+
+def post_completion(
+    endpoint: str, model_id: str, prompt: str, max_tokens: int
+) -> tuple[str, list[float], int]:
+    status = 404
+    raw = b""
+    for path, payload in _completion_requests(
+        model_id, prompt, max_tokens, stream=False
+    ):
+        status, raw = _http_json(endpoint, "POST", path, payload)
+        if status not in (404, 405):
+            break
+    if status != 200:
+        raise RuntimeError(f"Inference HTTP {status}: {raw[:300]!r}")
+    return _extract_sample(json.loads(raw.decode("utf-8")))
+
+
+def compare_logprobs(
+    cand: list[list[float]],
+    ref: list[list[float]],
+    *,
+    rtol: float,
+    atol: float,
+) -> tuple[bool, float, float]:
+    max_abs = 0.0
+    max_rel = 0.0
+    compared = 0
+    passed = True
+    for c_row, r_row in zip(cand, ref, strict=False):
+        for c_val, r_val in zip(c_row, r_row, strict=False):
+            if not (math.isfinite(c_val) and math.isfinite(r_val)):
+                return False, float("inf"), float("inf")
+            abs_d = abs(c_val - r_val)
+            rel_d = abs_d / max(abs(r_val), 1e-8)
+            max_abs = max(max_abs, abs_d)
+            max_rel = max(max_rel, rel_d)
+            compared += 1
+            if abs_d > atol + rtol * abs(r_val):
+                passed = False
+    if any(ref) and compared == 0:
+        return False, max_abs, max_rel
+    return passed, max_abs, max_rel
+
+
+def measure_stream(
+    endpoint: str, model_id: str, prompt: str, output_tokens: int
+) -> tuple[float, float, int]:
+    parsed = urlsplit(endpoint)
+    for path, body in _completion_requests(
+        model_id, prompt, output_tokens, stream=True
+    ):
+        conn = http.client.HTTPConnection(
+            parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=180.0
+        )
+        try:
+            start = time.perf_counter()
+            conn.request(
+                "POST",
+                path,
+                body=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            if resp.status in (404, 405) and path == "/v1/completions":
+                resp.read()
+                continue
+            if resp.status != 200:
+                raise RuntimeError(f"Benchmark HTTP {resp.status}")
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            if "text/event-stream" not in ctype:
+                payload = json.loads(resp.read().decode("utf-8"))
+                elapsed = (time.perf_counter() - start) * 1000.0
+                _, _, toks = _extract_sample(payload)
+                return elapsed, elapsed, max(1, toks)
+
+            ttft: float | None = None
+            chunks = 0
+            reported = 0
+            while line_bytes := resp.readline():
+                line = line_bytes.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data)
+                except ValueError:
+                    continue
+                usage = event.get("usage") or {}
+                if usage.get("completion_tokens"):
+                    reported = int(usage["completion_tokens"])
+                choices = event.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    tok = str(delta.get("content") or choices[0].get("text") or "")
+                    if tok:
+                        if ttft is None:
+                            ttft = (time.perf_counter() - start) * 1000.0
+                        chunks += 1
+            elapsed = (time.perf_counter() - start) * 1000.0
+            return (
+                elapsed,
+                elapsed if ttft is None else ttft,
+                max(1, reported or chunks),
+            )
+        finally:
+            conn.close()
+    raise RuntimeError("No OpenAI inference endpoint exposed.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--accelerator", required=True)
+    parser.add_argument("--count", required=True, type=int)
+    parser.add_argument("--weights-uri", required=True)
+    parser.add_argument("--parity-json", required=True)
+    parser.add_argument("--performance-json", required=True)
+    parser.add_argument("--out-file", required=True, type=Path)
+    args = parser.parse_args()
+
+    parsed_endpoint = urlsplit(args.endpoint)
+    if parsed_endpoint.scheme not in ("http", "https") or not parsed_endpoint.hostname:
+        raise ValueError(f"Invalid --endpoint URL: {args.endpoint!r}")
+
+    parity_cfg = json.loads(args.parity_json or "{}")
+    perf_cfg = json.loads(args.performance_json or "{}")
+
+    wait_ready(args.endpoint)
+    model_id = resolve_model_id(args.endpoint, args.weights_uri)
+    prompts = parity_cfg.get("sanity_prompts") or [
+        "Explain attention sinks in transformer models."
+    ]
+    rtol = float(parity_cfg.get("rtol", 0.01))
+    atol = float(parity_cfg.get("atol", 0.01))
+
+    sanity_passed = True
+    parity_passed = True
+    max_abs = 0.0
+    max_rel = 0.0
+    cand_lps: list[list[float]] = []
+    texts: list[str] = []
+
+    for prompt in prompts:
+        text, lps, toks = post_completion(args.endpoint, model_id, str(prompt), 64)
+        if not text.strip() or toks <= 0 or any(not math.isfinite(v) for v in lps):
+            sanity_passed = False
+            parity_passed = False
+            break
+        texts.append(text)
+        cand_lps.append(lps)
+
+    if sanity_passed:
+        ref_lps = parity_cfg.get("reference_logprobs")
+        if ref_lps:
+            parity_passed, max_abs, max_rel = compare_logprobs(
+                cand_lps,
+                [[float(v) for v in row] for row in ref_lps],
+                rtol=rtol,
+                atol=atol,
+            )
+        else:
+            rep_text, rep_lps, _ = post_completion(
+                args.endpoint, model_id, str(prompts[0]), 64
+            )
+            if cand_lps[0] and rep_lps:
+                parity_passed, max_abs, max_rel = compare_logprobs(
+                    [cand_lps[0]], [rep_lps], rtol=rtol, atol=atol
+                )
+            else:
+                parity_passed = rep_text == texts[0]
+
+    input_tokens = max(8, int(perf_cfg.get("input_tokens", 128)))
+    output_tokens = max(8, int(perf_cfg.get("output_tokens", 128)))
+    batch_size = max(1, int(perf_cfg.get("batch_size", 1)))
+    num_runs = max(1, int(perf_cfg.get("num_runs", 3)))
+    bench_prompt = (
+        "basalt token benchmark sequence " * max(1, (input_tokens + 4) // 5)
+    ).strip()
+
+    if perf_cfg.get("warmup", True):
+        measure_stream(args.endpoint, model_id, bench_prompt, min(16, output_tokens))
+
+    latencies: list[float] = []
+    ttfts: list[float] = []
+    total_tokens = 0
+    total_wall = 0.0
+    for _ in range(num_runs):
+        t0 = time.perf_counter()
+        if batch_size == 1:
+            batch = [
+                measure_stream(args.endpoint, model_id, bench_prompt, output_tokens)
+            ]
+        else:
+            with ThreadPoolExecutor(max_workers=batch_size) as pool:
+                batch = list(
+                    pool.map(
+                        lambda _: measure_stream(
+                            args.endpoint, model_id, bench_prompt, output_tokens
+                        ),
+                        range(batch_size),
+                    )
+                )
+        total_wall += max(time.perf_counter() - t0, 1e-6)
+        for lat, ttft, toks in batch:
+            latencies.append(lat)
+            ttfts.append(ttft)
+            total_tokens += toks
+
+    latency_ms = round(sum(latencies) / len(latencies), 3)
+    ttft_ms = round(sum(ttfts) / len(ttfts), 3)
+    tps = round(total_tokens / max(total_wall, 1e-6), 3)
+
+    result = {
+        "target_accelerator": args.accelerator,
+        "target_count": args.count,
+        "security_passed": True,
+        "sanity_passed": sanity_passed,
+        "parity_passed": parity_passed,
+        "max_abs_diff": round(max_abs, 6) if math.isfinite(max_abs) else 1e9,
+        "max_rel_diff": round(max_rel, 6) if math.isfinite(max_rel) else 1e9,
+        "latency_ms": latency_ms,
+        "ttft_ms": ttft_ms,
+        "throughput_tokens_per_sec": tps,
+    }
+    args.out_file.parent.mkdir(parents=True, exist_ok=True)
+    args.out_file.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
+
+    min_tps = perf_cfg.get("min_throughput_tokens_per_sec")
+    max_lat = perf_cfg.get("max_latency_ms")
+    max_ttft = perf_cfg.get("max_ttft_ms")
+    if not (sanity_passed and parity_passed):
+        print("Sanity or parity check failed.", file=sys.stderr)
+        sys.exit(1)
+    if min_tps is not None and tps < float(min_tps):
+        print(f"Throughput {tps} < minimum {min_tps}.", file=sys.stderr)
+        sys.exit(1)
+    if max_lat is not None and latency_ms > float(max_lat):
+        print(f"Latency {latency_ms} > max {max_lat}.", file=sys.stderr)
+        sys.exit(1)
+    if max_ttft is not None and ttft_ms > float(max_ttft):
+        print(f"TTFT {ttft_ms} > max {max_ttft}.", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
