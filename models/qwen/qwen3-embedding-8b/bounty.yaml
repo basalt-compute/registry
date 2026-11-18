@@ -1,0 +1,78 @@
+version: 1
+
+model:
+  name: qwen3-embedding-8b
+  weights_uri: Qwen/Qwen3-Embedding-8B
+  architecture: Qwen3ForCausalLM
+  hf_model_type: qwen3
+  family: qwen
+  quantization: none
+  parameter_count_b: 7.57
+  max_context_length: 40960
+  minimum_vram_gb: 16
+  type: embedding
+
+bounties:
+  - slug: qwen3-embedding-8b-tt-wormhole
+    type: royalty
+    engine: tt_metal
+    compute_backend: tt_metal
+    accelerator_family: wormhole
+    cpu_architecture: amd64
+    target_dir: targets/tenstorrent-wormhole-tt_metal
+    status: open
+    targets:
+      - accelerator: Wormhole-n150
+        count: 1
+        performance:
+          min_throughput_tokens_per_sec: 120.0
+          max_latency_ms: 250.0
+          max_ttft_ms: 250.0
+          batch_size: 2
+          input_tokens: 128
+      - accelerator: Wormhole-n300
+        count: 1
+        performance:
+          min_throughput_tokens_per_sec: 200.0
+          max_latency_ms: 160.0
+          max_ttft_ms: 160.0
+          batch_size: 2
+          input_tokens: 128
+    parity_config:
+      rtol: 0.01
+      atol: 0.01
+      reference_hardware: H100-80GB
+      sanity_prompts:
+        - "Semantic retrieval over technical code repositories."
+
+  - slug: qwen3-embedding-8b-tt-blackhole
+    type: royalty
+    engine: tt_metal
+    compute_backend: tt_metal
+    accelerator_family: blackhole
+    cpu_architecture: amd64
+    target_dir: targets/tenstorrent-blackhole-tt_metal
+    status: open
+    targets:
+      - accelerator: Blackhole-p100
+        count: 1
+        performance:
+          min_throughput_tokens_per_sec: 220.0
+          max_latency_ms: 140.0
+          max_ttft_ms: 140.0
+          batch_size: 2
+          input_tokens: 128
+      - accelerator: Blackhole-p150
+        count: 1
+        performance:
+          min_throughput_tokens_per_sec: 250.0
+          max_latency_ms: 125.0
+          max_ttft_ms: 125.0
+          batch_size: 2
+          input_tokens: 128
+    parity_config:
+      rtol: 0.01
+      atol: 0.01
+      reference_hardware: H100-80GB
+      sanity_prompts:
+        - "Semantic retrieval over technical code repositories."

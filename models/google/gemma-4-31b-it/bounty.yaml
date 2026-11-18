@@ -1,0 +1,39 @@
+version: 1
+
+model:
+  name: gemma-4-31b-it
+  weights_uri: google/gemma-4-31B-it
+  architecture: Gemma4ForConditionalGeneration
+  hf_model_type: gemma4
+  family: gemma
+  quantization: none
+  parameter_count_b: 31.00
+  max_context_length: 131072
+  minimum_vram_gb: 64
+  type: multimodal
+
+bounties:
+  - slug: gemma-4-31b-it-tt-wormhole
+    type: royalty
+    engine: tt_metal
+    compute_backend: tt_metal
+    accelerator_family: wormhole
+    cpu_architecture: amd64
+    target_dir: targets/tenstorrent-wormhole-tt_metal
+    status: open
+    targets:
+      - accelerator: Wormhole-n300
+        count: 4
+        performance:
+          min_throughput_tokens_per_sec: 18.0
+          max_latency_ms: 75.0
+          max_ttft_ms: 160.0
+          batch_size: 1
+          input_tokens: 512
+          output_tokens: 128
+    parity_config:
+      rtol: 0.02
+      atol: 0.02
+      reference_hardware: H100-80GB
+      sanity_prompts:
+        - "Explain interleaving local sliding-window and global attention layers."
