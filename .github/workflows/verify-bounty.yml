@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
-      candidate_repository: ${{ steps.meta.outputs.candidate_repository }}
+      candidate_repository: ${{ steps.prepare.outputs.candidate_repository }}
       candidate_digest: ${{ steps.build.outputs.digest }}
       matrix: ${{ steps.prepare.outputs.matrix }}
     steps:
@@ -44,47 +44,20 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Validate workflow inputs and resolve OCI repository
-        id: meta
+      - name: Validate inputs and download speculative merge tarball
         env:
-          OCI_REPO_VAR: ${{ vars.OCI_REGISTRY_REPOSITORY }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           SUBMISSION_ID: ${{ inputs.submission_id }}
           SPECULATIVE_SHA: ${{ inputs.speculative_merge_sha }}
           CANDIDATE_TAG: ${{ inputs.candidate_image_tag }}
           TARGET_PATH: ${{ inputs.target_path }}
         run: |
-          python3 - <<'PY'
-          import os, pathlib, re, uuid
-
-          uuid.UUID(os.environ["SUBMISSION_ID"])
-          sha = os.environ["SPECULATIVE_SHA"]
-          if not re.fullmatch(r"[0-9a-f]{40}", sha):
-              raise ValueError(f"Invalid speculative_merge_sha: {sha!r}")
-
-          tag = os.environ["CANDIDATE_TAG"]
-          if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", tag):
-              raise ValueError(f"Invalid candidate_image_tag: {tag!r}")
-
-          target_parts = pathlib.PurePosixPath(os.environ["TARGET_PATH"].strip("/")).parts
-          if (
-              len(target_parts) < 5
-              or target_parts[0] != "models"
-              or "targets" not in target_parts
-              or any(p in ("", ".", "..") for p in target_parts)
-          ):
-              raise ValueError(f"Invalid target_path: {os.environ['TARGET_PATH']!r}")
-
-          repo = (os.environ.get("OCI_REPO_VAR") or "").strip() or "basaltcompute/models"
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"candidate_repository={repo}\n")
-          PY
-
-      - name: Download speculative merge tarball
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          SPECULATIVE_SHA: ${{ inputs.speculative_merge_sha }}
-        run: |
+          python3 .github/scripts/prepare_overlay.py validate-inputs \
+            --submission-id "$SUBMISSION_ID" \
+            --commit-sha "$SPECULATIVE_SHA" \
+            --candidate-tag "$CANDIDATE_TAG" \
+            --target-path "$TARGET_PATH"
           curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/${GH_REPO}/tarball/${SPECULATIVE_SHA}" \
             -o /tmp/overlay.tar.gz
@@ -96,8 +69,10 @@ jobs:
           TARGET_PATH: ${{ inputs.target_path }}
           BOUNTY_SLUG: ${{ inputs.bounty_slug }}
           COMMIT_SHA: ${{ inputs.speculative_merge_sha }}
+          OCI_REPO_VAR: ${{ vars.OCI_REGISTRY_REPOSITORY }}
         run: |
-          python3 .github/scripts/prepare_overlay.py \
+          echo "candidate_repository=${OCI_REPO_VAR:-basaltcompute/models}" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/prepare_overlay.py prepare \
             --tarball /tmp/overlay.tar.gz \
             --target-path "$TARGET_PATH" \
             --bounty-slug "$BOUNTY_SLUG" \
@@ -126,7 +101,7 @@ jobs:
           push: true
           provenance: false
           sbom: false
-          tags: ${{ steps.meta.outputs.candidate_repository }}:${{ inputs.candidate_image_tag }}
+          tags: ${{ steps.prepare.outputs.candidate_repository }}:${{ inputs.candidate_image_tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -143,7 +118,7 @@ jobs:
         uses: aquasecurity/trivy-action@0.28.0
         with:
           scan-type: image
-          image-ref: ${{ steps.meta.outputs.candidate_repository }}@${{ steps.build.outputs.digest }}
+          image-ref: ${{ steps.prepare.outputs.candidate_repository }}@${{ steps.build.outputs.digest }}
           severity: CRITICAL
           scanners: vuln
           pkg-types: library
@@ -184,90 +159,14 @@ jobs:
           SUBMISSION_ID: ${{ inputs.submission_id }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          python3 - <<'PY'
-          import json, os, socket, subprocess, uuid
-
-          sub_id = str(uuid.UUID(os.environ["SUBMISSION_ID"]))
-          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-              sock.bind(("127.0.0.1", 0))
-              host_port = sock.getsockname()[1]
-
-          plan = json.loads(os.environ["VERIFICATION_PLAN_JSON"])
-          container_port = int(plan.get("port", 8000))
-          meta = plan.get("compatibility_metadata") or {}
-
-          reserved_keys = {
-              "MESH_DEVICE",
-              "TT_SUPPORTED_DEVICES",
-              "WEIGHTS_URI",
-              "HF_TOKEN",
-              "HUGGING_FACE_HUB_TOKEN",
-              "LD_PRELOAD",
-              "LD_LIBRARY_PATH",
-              "PYTHONPATH",
-              "PYTHONSTARTUP",
-              "PYTHONHOME",
-              "PORT",
-          }
-          reserved_prefixes = (
-              "BASALT_",
-              "GITHUB_",
-              "ACTIONS_",
-              "DOCKER_",
-              "OCI_",
-              "AWS_",
-              "GOOGLE_",
-          )
-          env_vars = {}
-          for k, v in (meta.get("env_vars") or {}).items():
-              upper = str(k).upper()
-              if upper in reserved_keys or upper.startswith(reserved_prefixes):
-                  continue
-              env_vars[str(k)] = str(v)
-
-          env_vars.update(json.loads(os.environ.get("TARGET_DEFAULT_ENV_JSON") or "{}"))
-          env_vars["WEIGHTS_URI"] = str(plan["weights_uri"])
-          env_vars["PORT"] = str(container_port)
-          if meta.get("supported_devices"):
-              env_vars["TT_SUPPORTED_DEVICES"] = ",".join(meta["supported_devices"])
-          if os.environ.get("HF_TOKEN"):
-              env_vars["HF_TOKEN"] = os.environ["HF_TOKEN"]
-
-          env_flags = []
-          for k, v in env_vars.items():
-              env_flags.extend(["-e", f"{k}={v}"])
-
-          raw_args = list(plan.get("args") or [])
-          if not raw_args and plan.get("entrypoint_mode", "engine") == "engine":
-              raw_args = ["--model", str(plan["weights_uri"])]
-          args = [
-              str(a).replace("{weights_uri}", str(plan["weights_uri"]))
-                    .replace("{tensor_parallel_size}", os.environ["TARGET_COUNT"])
-                    .replace("{exposed_port}", str(container_port))
-              for a in raw_args
-          ]
-          device_flags = os.environ["TARGET_DEVICE_FLAGS"].split()
-          sec_flags = ["--pids-limit=512"]
-          if "--privileged" not in device_flags:
-              sec_flags.extend(["--cap-drop=ALL", "--security-opt=no-new-privileges"])
-
-          container_name = f"basalt-ci-{sub_id}"
-          cmd = [
-              "docker", "run", "-d", "--rm",
-              "--name", container_name,
-              "--ipc=host",
-              *device_flags,
-              *sec_flags,
-              "-p", f"127.0.0.1:{host_port}:{container_port}",
-              *env_flags,
-              os.environ["CANDIDATE_IMAGE"],
-              *args,
-          ]
-          subprocess.run(cmd, check=True)
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
-              fh.write(f"BASALT_CI_HOST_PORT={host_port}\n")
-              fh.write(f"BASALT_CI_CONTAINER_NAME={container_name}\n")
-          PY
+          python3 .github/scripts/launch_candidate.py \
+            --submission-id "$SUBMISSION_ID" \
+            --candidate-image "$CANDIDATE_IMAGE" \
+            --plan-json "$VERIFICATION_PLAN_JSON" \
+            --target-count "$TARGET_COUNT" \
+            --device-flags "$TARGET_DEVICE_FLAGS" \
+            --default-env-json "$TARGET_DEFAULT_ENV_JSON" \
+            --github-env "$GITHUB_ENV"
 
       - name: Run sanity, parity, and benchmark checks
         env:
@@ -275,25 +174,16 @@ jobs:
           PERF_JSON: ${{ matrix.target.performance_json }}
           TARGET_ACCEL: ${{ matrix.target.accelerator }}
           TARGET_COUNT: ${{ matrix.target.count }}
+          HOST_PORT: ${{ env.BASALT_CI_HOST_PORT }}
         run: |
           mkdir -p /tmp/ci-results
-          python3 - <<'PY'
-          import json, os, subprocess
-          plan = json.loads(os.environ["VERIFICATION_PLAN_JSON"])
-          port = int(os.environ["BASALT_CI_HOST_PORT"])
-          accel = os.environ["TARGET_ACCEL"]
-          count = os.environ["TARGET_COUNT"]
-          subprocess.run([
-              "python3", ".github/scripts/verify_model.py",
-              "--endpoint", f"http://127.0.0.1:{port}",
-              "--accelerator", accel,
-              "--count", count,
-              "--weights-uri", str(plan["weights_uri"]),
-              "--parity-json", json.dumps(plan.get("parity_config") or {}),
-              "--performance-json", os.environ["PERF_JSON"],
-              "--out-file", f"/tmp/ci-results/{accel}-{count}.json",
-          ], check=True)
-          PY
+          python3 .github/scripts/verify_model.py \
+            --endpoint "http://127.0.0.1:${HOST_PORT}" \
+            --accelerator "$TARGET_ACCEL" \
+            --count "$TARGET_COUNT" \
+            --plan-json "$VERIFICATION_PLAN_JSON" \
+            --performance-json "$PERF_JSON" \
+            --out-file "/tmp/ci-results/${TARGET_ACCEL}-${TARGET_COUNT}.json"
 
       - name: Capture candidate logs on failure
         if: failure()
@@ -354,7 +244,7 @@ jobs:
 
       - name: Post signed verification callback to Basalt
         env:
-          BASALT_CALLBACK_URL: ${{ secrets.BASALT_API_URL }}/api/webhooks/verification
+          BASALT_CALLBACK_URL: ${{ secrets.BASALT_API_URL }}/v1/webhooks/verification
           BASALT_VERIFICATION_WEBHOOK_SECRET: ${{ secrets.BASALT_VERIFICATION_WEBHOOK_SECRET }}
           BUILD_RESULT: ${{ needs.build-and-scan.result }}
           VERIFY_RESULT: ${{ needs.verify-hardware.result }}

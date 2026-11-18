@@ -1,16 +1,44 @@
 #!/usr/bin/env python3
-"""Runs readiness wait, sanity/parity checks, and streaming SSE benchmark against localhost."""
+"""Runs readiness wait, sanity/parity checks, and benchmarks against localhost."""
+
+from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 import http.client
 import json
 import math
+from pathlib import Path
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
+
+
+@dataclass(frozen=True)
+class CheckOutcome:
+    sanity_passed: bool
+    parity_passed: bool
+    max_abs_diff: float
+    max_rel_diff: float
+    latency_ms: float
+    ttft_ms: float
+    throughput_tokens_per_sec: float
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    target_accelerator: str
+    target_count: int
+    security_passed: bool
+    sanity_passed: bool
+    parity_passed: bool
+    max_abs_diff: float
+    max_rel_diff: float
+    latency_ms: float
+    ttft_ms: float
+    throughput_tokens_per_sec: float
 
 
 def _http_json(
@@ -61,7 +89,7 @@ def resolve_model_id(endpoint: str, fallback: str) -> str:
             data = json.loads(raw.decode("utf-8")).get("data") or []
             if data and data[0].get("id"):
                 return str(data[0]["id"]).strip()
-    except OSError, http.client.HTTPException, ValueError:
+    except (OSError, http.client.HTTPException, ValueError):
         pass
     return fallback
 
@@ -82,23 +110,24 @@ def _completion_requests(
     }
     if stream:
         extra = {"stream": True, "stream_options": {"include_usage": True}}
-        comp_payload = {**base, "prompt": prompt, **extra}
-        chat_payload = {
-            **base,
-            "messages": [{"role": "user", "content": prompt}],
-            **extra,
-        }
-    else:
-        comp_payload = {**base, "prompt": prompt, "logprobs": 5}
-        chat_payload = {
-            **base,
-            "messages": [{"role": "user", "content": prompt}],
-            "logprobs": True,
-            "top_logprobs": 5,
-        }
+        return [
+            ("/v1/completions", {**base, "prompt": prompt, **extra}),
+            (
+                "/v1/chat/completions",
+                {**base, "messages": [{"role": "user", "content": prompt}], **extra},
+            ),
+        ]
     return [
-        ("/v1/completions", comp_payload),
-        ("/v1/chat/completions", chat_payload),
+        ("/v1/completions", {**base, "prompt": prompt, "logprobs": 5}),
+        (
+            "/v1/chat/completions",
+            {
+                **base,
+                "messages": [{"role": "user", "content": prompt}],
+                "logprobs": True,
+                "top_logprobs": 5,
+            },
+        ),
     ]
 
 
@@ -137,7 +166,30 @@ def post_completion(
     return _extract_sample(json.loads(raw.decode("utf-8")))
 
 
-def compare_logprobs(
+def post_embedding(
+    endpoint: str, model_id: str, prompt: str
+) -> tuple[list[float], int]:
+    status, raw = _http_json(
+        endpoint,
+        "POST",
+        "/v1/embeddings",
+        {"model": model_id, "input": prompt},
+    )
+    if status != 200:
+        raise RuntimeError(f"Embedding HTTP {status}: {raw[:300]!r}")
+    payload = json.loads(raw.decode("utf-8"))
+    rows = payload.get("data") or []
+    if not rows:
+        raise RuntimeError("Embedding response missing `data` items.")
+    vector = [float(v) for v in (rows[0].get("embedding") or [])]
+    usage = payload.get("usage") or {}
+    tokens = int(usage.get("prompt_tokens") or usage.get("total_tokens") or 0)
+    if tokens <= 0:
+        tokens = max(1, len(prompt.split()))
+    return vector, tokens
+
+
+def compare_vectors(
     cand: list[list[float]],
     ref: list[list[float]],
     *,
@@ -231,32 +283,55 @@ def measure_stream(
     raise RuntimeError("No OpenAI inference endpoint exposed.")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--endpoint", required=True)
-    parser.add_argument("--accelerator", required=True)
-    parser.add_argument("--count", required=True, type=int)
-    parser.add_argument("--weights-uri", required=True)
-    parser.add_argument("--parity-json", required=True)
-    parser.add_argument("--performance-json", required=True)
-    parser.add_argument("--out-file", required=True, type=Path)
-    args = parser.parse_args()
+def measure_embedding(
+    endpoint: str, model_id: str, prompt: str
+) -> tuple[float, float, int]:
+    start = time.perf_counter()
+    vec, toks = post_embedding(endpoint, model_id, prompt)
+    if not vec:
+        raise RuntimeError("Embedding benchmark returned an empty vector.")
+    elapsed = (time.perf_counter() - start) * 1000.0
+    return elapsed, elapsed, max(1, toks)
 
-    parsed_endpoint = urlsplit(args.endpoint)
-    if parsed_endpoint.scheme not in ("http", "https") or not parsed_endpoint.hostname:
-        raise ValueError(f"Invalid --endpoint URL: {args.endpoint!r}")
 
-    parity_cfg = json.loads(args.parity_json or "{}")
-    perf_cfg = json.loads(args.performance_json or "{}")
+def _run_benchmark_batches(
+    fn: Callable[[], tuple[float, float, int]],
+    *,
+    batch_size: int,
+    num_runs: int,
+) -> tuple[float, float, float]:
+    latencies: list[float] = []
+    ttfts: list[float] = []
+    total_tokens = 0
+    total_wall = 0.0
+    for _ in range(num_runs):
+        t0 = time.perf_counter()
+        if batch_size == 1:
+            batch = [fn()]
+        else:
+            with ThreadPoolExecutor(max_workers=batch_size) as pool:
+                batch = list(pool.map(lambda _: fn(), range(batch_size)))
+        total_wall += max(time.perf_counter() - t0, 1e-6)
+        for lat, ttft, toks in batch:
+            latencies.append(lat)
+            ttfts.append(ttft)
+            total_tokens += toks
+    return (
+        round(sum(latencies) / len(latencies), 3),
+        round(sum(ttfts) / len(ttfts), 3),
+        round(total_tokens / max(total_wall, 1e-6), 3),
+    )
 
-    wait_ready(args.endpoint)
-    model_id = resolve_model_id(args.endpoint, args.weights_uri)
-    prompts = parity_cfg.get("sanity_prompts") or [
-        "Explain attention sinks in transformer models."
-    ]
+
+def verify_generative(
+    endpoint: str,
+    model_id: str,
+    prompts: list[str],
+    parity_cfg: dict[str, Any],
+    perf_cfg: dict[str, Any],
+) -> CheckOutcome:
     rtol = float(parity_cfg.get("rtol", 0.01))
     atol = float(parity_cfg.get("atol", 0.01))
-
     sanity_passed = True
     parity_passed = True
     max_abs = 0.0
@@ -265,7 +340,7 @@ def main() -> None:
     texts: list[str] = []
 
     for prompt in prompts:
-        text, lps, toks = post_completion(args.endpoint, model_id, str(prompt), 64)
+        text, lps, toks = post_completion(endpoint, model_id, prompt, 64)
         if not text.strip() or toks <= 0 or any(not math.isfinite(v) for v in lps):
             sanity_passed = False
             parity_passed = False
@@ -276,18 +351,16 @@ def main() -> None:
     if sanity_passed:
         ref_lps = parity_cfg.get("reference_logprobs")
         if ref_lps:
-            parity_passed, max_abs, max_rel = compare_logprobs(
+            parity_passed, max_abs, max_rel = compare_vectors(
                 cand_lps,
                 [[float(v) for v in row] for row in ref_lps],
                 rtol=rtol,
                 atol=atol,
             )
         else:
-            rep_text, rep_lps, _ = post_completion(
-                args.endpoint, model_id, str(prompts[0]), 64
-            )
+            rep_text, rep_lps, _ = post_completion(endpoint, model_id, prompts[0], 64)
             if cand_lps[0] and rep_lps:
-                parity_passed, max_abs, max_rel = compare_logprobs(
+                parity_passed, max_abs, max_rel = compare_vectors(
                     [cand_lps[0]], [rep_lps], rtol=rtol, atol=atol
                 )
             else:
@@ -302,67 +375,176 @@ def main() -> None:
     ).strip()
 
     if perf_cfg.get("warmup", True):
-        measure_stream(args.endpoint, model_id, bench_prompt, min(16, output_tokens))
+        measure_stream(endpoint, model_id, bench_prompt, min(16, output_tokens))
 
-    latencies: list[float] = []
-    ttfts: list[float] = []
-    total_tokens = 0
-    total_wall = 0.0
-    for _ in range(num_runs):
-        t0 = time.perf_counter()
-        if batch_size == 1:
-            batch = [
-                measure_stream(args.endpoint, model_id, bench_prompt, output_tokens)
-            ]
+    lat_ms, ttft_ms, tps = _run_benchmark_batches(
+        lambda: measure_stream(endpoint, model_id, bench_prompt, output_tokens),
+        batch_size=batch_size,
+        num_runs=num_runs,
+    )
+    return CheckOutcome(
+        sanity_passed=sanity_passed,
+        parity_passed=parity_passed,
+        max_abs_diff=max_abs,
+        max_rel_diff=max_rel,
+        latency_ms=lat_ms,
+        ttft_ms=ttft_ms,
+        throughput_tokens_per_sec=tps,
+    )
+
+
+def verify_embeddings(
+    endpoint: str,
+    model_id: str,
+    prompts: list[str],
+    parity_cfg: dict[str, Any],
+    perf_cfg: dict[str, Any],
+) -> CheckOutcome:
+    rtol = float(parity_cfg.get("rtol", 0.01))
+    atol = float(parity_cfg.get("atol", 0.01))
+    sanity_passed = True
+    parity_passed = True
+    max_abs = 0.0
+    max_rel = 0.0
+    cand_vecs: list[list[float]] = []
+
+    for prompt in prompts:
+        vec, toks = post_embedding(endpoint, model_id, prompt)
+        has_magnitude = any(abs(v) > 0.0 for v in vec)
+        if not vec or not has_magnitude or toks <= 0 or any(not math.isfinite(v) for v in vec):
+            sanity_passed = False
+            parity_passed = False
+            break
+        cand_vecs.append(vec)
+
+    if sanity_passed:
+        ref_vecs = parity_cfg.get("reference_embeddings")
+        if ref_vecs:
+            parity_passed, max_abs, max_rel = compare_vectors(
+                cand_vecs,
+                [[float(v) for v in row] for row in ref_vecs],
+                rtol=rtol,
+                atol=atol,
+            )
         else:
-            with ThreadPoolExecutor(max_workers=batch_size) as pool:
-                batch = list(
-                    pool.map(
-                        lambda _: measure_stream(
-                            args.endpoint, model_id, bench_prompt, output_tokens
-                        ),
-                        range(batch_size),
-                    )
-                )
-        total_wall += max(time.perf_counter() - t0, 1e-6)
-        for lat, ttft, toks in batch:
-            latencies.append(lat)
-            ttfts.append(ttft)
-            total_tokens += toks
+            rep_vec, _ = post_embedding(endpoint, model_id, prompts[0])
+            parity_passed, max_abs, max_rel = compare_vectors(
+                [cand_vecs[0]], [rep_vec], rtol=rtol, atol=atol
+            )
 
-    latency_ms = round(sum(latencies) / len(latencies), 3)
-    ttft_ms = round(sum(ttfts) / len(ttfts), 3)
-    tps = round(total_tokens / max(total_wall, 1e-6), 3)
+    input_tokens = max(8, int(perf_cfg.get("input_tokens", 128)))
+    batch_size = max(1, int(perf_cfg.get("batch_size", 1)))
+    num_runs = max(1, int(perf_cfg.get("num_runs", 3)))
+    bench_prompt = (
+        "basalt embedding benchmark sequence " * max(1, (input_tokens + 4) // 5)
+    ).strip()
 
-    result = {
-        "target_accelerator": args.accelerator,
-        "target_count": args.count,
-        "security_passed": True,
-        "sanity_passed": sanity_passed,
-        "parity_passed": parity_passed,
-        "max_abs_diff": round(max_abs, 6) if math.isfinite(max_abs) else 1e9,
-        "max_rel_diff": round(max_rel, 6) if math.isfinite(max_rel) else 1e9,
-        "latency_ms": latency_ms,
-        "ttft_ms": ttft_ms,
-        "throughput_tokens_per_sec": tps,
-    }
+    if perf_cfg.get("warmup", True):
+        measure_embedding(endpoint, model_id, bench_prompt)
+
+    lat_ms, ttft_ms, tps = _run_benchmark_batches(
+        lambda: measure_embedding(endpoint, model_id, bench_prompt),
+        batch_size=batch_size,
+        num_runs=num_runs,
+    )
+    return CheckOutcome(
+        sanity_passed=sanity_passed,
+        parity_passed=parity_passed,
+        max_abs_diff=max_abs,
+        max_rel_diff=max_rel,
+        latency_ms=lat_ms,
+        ttft_ms=ttft_ms,
+        throughput_tokens_per_sec=tps,
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--accelerator", required=True)
+    parser.add_argument("--count", required=True, type=int)
+    parser.add_argument("--plan-json", default="")
+    parser.add_argument("--weights-uri", default="")
+    parser.add_argument("--model-type", default="text")
+    parser.add_argument("--parity-json", default="{}")
+    parser.add_argument("--performance-json", required=True)
+    parser.add_argument("--out-file", required=True, type=Path)
+    return parser.parse_args(argv)
+
+
+def main() -> None:
+    args = parse_args()
+
+    parsed_endpoint = urlsplit(args.endpoint)
+    if parsed_endpoint.scheme not in ("http", "https") or not parsed_endpoint.hostname:
+        raise ValueError(f"Invalid --endpoint URL: {args.endpoint!r}")
+
+    plan: dict[str, Any] = json.loads(args.plan_json) if args.plan_json else {}
+    weights_uri = str(plan.get("weights_uri") or args.weights_uri)
+    if not weights_uri:
+        raise ValueError("Missing model weights_uri (--plan-json or --weights-uri).")
+    model_type = str(plan.get("model_type") or args.model_type or "text")
+    parity_cfg: dict[str, Any] = (
+        dict(plan.get("parity_config") or {})
+        if plan
+        else json.loads(args.parity_json or "{}")
+    )
+    perf_cfg: dict[str, Any] = json.loads(args.performance_json or "{}")
+
+    wait_ready(args.endpoint)
+    model_id = resolve_model_id(args.endpoint, weights_uri)
+    raw_prompts = parity_cfg.get("sanity_prompts") or [
+        "Explain attention sinks in transformer models."
+    ]
+    prompts = [str(p) for p in raw_prompts]
+
+    if model_type.strip().lower() == "embedding":
+        outcome = verify_embeddings(args.endpoint, model_id, prompts, parity_cfg, perf_cfg)
+    else:
+        outcome = verify_generative(args.endpoint, model_id, prompts, parity_cfg, perf_cfg)
+
+    result = VerificationResult(
+        target_accelerator=args.accelerator,
+        target_count=args.count,
+        security_passed=True,
+        sanity_passed=outcome.sanity_passed,
+        parity_passed=outcome.parity_passed,
+        max_abs_diff=(
+            round(outcome.max_abs_diff, 6)
+            if math.isfinite(outcome.max_abs_diff)
+            else 1e9
+        ),
+        max_rel_diff=(
+            round(outcome.max_rel_diff, 6)
+            if math.isfinite(outcome.max_rel_diff)
+            else 1e9
+        ),
+        latency_ms=outcome.latency_ms,
+        ttft_ms=outcome.ttft_ms,
+        throughput_tokens_per_sec=outcome.throughput_tokens_per_sec,
+    )
     args.out_file.parent.mkdir(parents=True, exist_ok=True)
-    args.out_file.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
+    args.out_file.write_text(
+        json.dumps(asdict(result), allow_nan=False), encoding="utf-8"
+    )
 
     min_tps = perf_cfg.get("min_throughput_tokens_per_sec")
     max_lat = perf_cfg.get("max_latency_ms")
     max_ttft = perf_cfg.get("max_ttft_ms")
-    if not (sanity_passed and parity_passed):
+    if not (outcome.sanity_passed and outcome.parity_passed):
         print("Sanity or parity check failed.", file=sys.stderr)
         sys.exit(1)
-    if min_tps is not None and tps < float(min_tps):
-        print(f"Throughput {tps} < minimum {min_tps}.", file=sys.stderr)
+    if min_tps is not None and outcome.throughput_tokens_per_sec < float(min_tps):
+        print(
+            f"Throughput {outcome.throughput_tokens_per_sec} < minimum {min_tps}.",
+            file=sys.stderr,
+        )
         sys.exit(1)
-    if max_lat is not None and latency_ms > float(max_lat):
-        print(f"Latency {latency_ms} > max {max_lat}.", file=sys.stderr)
+    if max_lat is not None and outcome.latency_ms > float(max_lat):
+        print(f"Latency {outcome.latency_ms} > max {max_lat}.", file=sys.stderr)
         sys.exit(1)
-    if max_ttft is not None and ttft_ms > float(max_ttft):
-        print(f"TTFT {ttft_ms} > max {max_ttft}.", file=sys.stderr)
+    if max_ttft is not None and outcome.ttft_ms > float(max_ttft):
+        print(f"TTFT {outcome.ttft_ms} > max {max_ttft}.", file=sys.stderr)
         sys.exit(1)
 
 

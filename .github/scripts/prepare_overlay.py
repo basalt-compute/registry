@@ -8,15 +8,54 @@ import shlex
 import sys
 import tarfile
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TypedDict
+import uuid
 
 OVERLAY_INSTALL_ROOT = "/opt/basalt/overlay"
 MAX_EXTRACTED_BYTES = 64 * 1024 * 1024
 MAX_EXTRACTED_FILES = 1000
 
 _DIGEST_PINNED_IMAGE_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-z]{4,64}$")
+_SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+_OCI_TAG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _BLOCKED_PIP_PREFIXES = ("-", "git+", "http://", "https://", "file://", "ssh://")
 _DISALLOWED_SERVER_FILENAMES = frozenset({"dockerfile", ".env"})
+
+
+class MatrixEntry(TypedDict):
+    accelerator: str
+    count: int
+    performance_json: str
+    runner_labels: list[str]
+    device_flags: str
+    default_env_json: str
+
+
+class MatrixOutput(TypedDict):
+    include: list[MatrixEntry]
+
+
+def validate_ci_inputs(
+    *,
+    submission_id: str,
+    commit_sha: str,
+    candidate_tag: str,
+    target_path: str,
+) -> None:
+    """Validates `workflow_dispatch` inputs strictly before touching GitHub archives."""
+    uuid.UUID(submission_id)
+    if not _SHA1_HEX_RE.fullmatch(commit_sha):
+        raise ValueError(f"Invalid speculative_merge_sha: {commit_sha!r}")
+    if not _OCI_TAG_RE.fullmatch(candidate_tag):
+        raise ValueError(f"Invalid candidate_image_tag: {candidate_tag!r}")
+    target_parts = PurePosixPath(target_path.strip("/")).parts
+    if (
+        len(target_parts) < 5
+        or target_parts[0] != "models"
+        or "targets" not in target_parts
+        or any(part in ("", ".", "..") for part in target_parts)
+    ):
+        raise ValueError(f"Invalid target_path: {target_path!r}")
 
 _BACKEND_DEVICE_FLAGS: dict[str, list[str]] = {
     "tt_metal": ["--device=/dev/tenstorrent"],
@@ -32,6 +71,9 @@ _TT_DEVICE_TOPOLOGY_MAP: dict[str, str] = {
     "Wormhole-n150": "N150",
     "Wormhole-n300": "N300",
     "Grayskull-e150": "E150",
+    "Blackhole-p100": "P100",
+    "Blackhole-p150": "P150",
+    "Blackhole-p300": "P300",
 }
 
 
@@ -197,13 +239,13 @@ def render_overlay_dockerfile(
     return "\n".join(lines) + "\n"
 
 
-def build_matrix(plan: dict[str, Any]) -> dict[str, Any]:
+def build_matrix(plan: dict[str, Any]) -> MatrixOutput:
     backend = str(plan.get("compute_backend") or "")
     device_flags = _BACKEND_DEVICE_FLAGS.get(backend)
     if device_flags is None:
         raise ValueError(f"Unsupported compute_backend for CI runners: {backend!r}")
 
-    include: list[dict[str, Any]] = []
+    include: list[MatrixEntry] = []
     for target in plan.get("targets") or []:
         accel = str(target["accelerator"])
         count = int(target.get("count", 1))
@@ -225,18 +267,36 @@ def build_matrix(plan: dict[str, Any]) -> dict[str, Any]:
     return {"include": include}
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tarball", required=True, type=Path)
-    parser.add_argument("--target-path", required=True)
-    parser.add_argument("--bounty-slug", required=True)
-    parser.add_argument("--commit-sha", required=True)
-    parser.add_argument("--plan-json", required=True)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    parser.add_argument("--github-output", type=Path)
-    args = parser.parse_args()
+    subparsers = parser.add_subparsers(dest="command", required=True)
 
-    plan = json.loads(args.plan_json)
+    val_p = subparsers.add_parser("validate-inputs")
+    val_p.add_argument("--submission-id", required=True)
+    val_p.add_argument("--commit-sha", required=True)
+    val_p.add_argument("--candidate-tag", required=True)
+    val_p.add_argument("--target-path", required=True)
+
+    prep_p = subparsers.add_parser("prepare")
+    prep_p.add_argument("--tarball", required=True, type=Path)
+    prep_p.add_argument("--target-path", required=True)
+    prep_p.add_argument("--bounty-slug", required=True)
+    prep_p.add_argument("--commit-sha", required=True)
+    prep_p.add_argument("--plan-json", required=True)
+    prep_p.add_argument("--out-dir", required=True, type=Path)
+    prep_p.add_argument("--github-output", type=Path)
+
+    args = parser.parse_args(argv)
+    if args.command == "validate-inputs":
+        validate_ci_inputs(
+            submission_id=args.submission_id,
+            commit_sha=args.commit_sha,
+            candidate_tag=args.candidate_tag,
+            target_path=args.target_path,
+        )
+        return
+
+    plan: dict[str, Any] = json.loads(args.plan_json)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     has_server, has_pyproject, has_main = extract_target_server(
         tar_path=args.tarball,
