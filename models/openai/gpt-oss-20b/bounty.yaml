@@ -5,12 +5,13 @@ model:
   weights_uri: openai/gpt-oss-20b
   architecture: GptOssForCausalLM
   hf_model_type: gpt_oss
-  family: other
-  quantization: none
-  parameter_count_b: 20.90
+  family: openai
+  quantization: mxfp4
+  parameter_count_b: 20.91
   max_context_length: 131072
-  minimum_vram_gb: 24
+  minimum_vram_gb: 14
   type: text
+  task: chat
 
 bounties:
   - slug: gpt-oss-20b-tt-wormhole
@@ -25,12 +26,11 @@ bounties:
       - accelerator: Wormhole-n300
         count: 4
         performance:
-          min_throughput_tokens_per_sec: 25.0
-          max_latency_ms: 60.0
-          max_ttft_ms: 130.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.02
       atol: 0.02
@@ -50,30 +50,27 @@ bounties:
       - accelerator: Blackhole-p100
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 16.0
-          max_latency_ms: 85.0
-          max_ttft_ms: 140.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
       - accelerator: Blackhole-p150
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 18.0
-          max_latency_ms: 75.0
-          max_ttft_ms: 130.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
       - accelerator: Blackhole-p300
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 32.0
-          max_latency_ms: 45.0
-          max_ttft_ms: 95.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.02
       atol: 0.02

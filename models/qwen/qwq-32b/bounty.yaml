@@ -1,0 +1,74 @@
+version: 1
+
+model:
+  name: QwQ-32B
+  weights_uri: Qwen/QwQ-32B
+  architecture: Qwen2ForCausalLM
+  hf_model_type: qwen2
+  family: qwen
+  quantization: none
+  parameter_count_b: 32.76
+  max_context_length: 40960
+  minimum_vram_gb: 84
+  type: text
+  task: chat
+
+bounties:
+  - slug: qwq-32b-tt-wormhole
+    type: royalty
+    engine: tt_metal
+    compute_backend: tt_metal
+    accelerator_family: wormhole
+    cpu_architecture: amd64
+    target_dir: targets/tenstorrent-wormhole-tt_metal
+    status: open
+    targets:
+      - accelerator: Wormhole-n300
+        count: 4
+        performance:
+          # Source: tenstorrent/tt-inference-server@0.26.1 (T3K: tput_user=20.5, ttft_ms=126.0) * 0.85/1.15 margin
+          min_throughput_tokens_per_sec: 17.4
+          max_latency_ms: 60.0
+          max_ttft_ms: 145.0
+          batch_size: 1
+          input_tokens: 128
+          output_tokens: 128
+          saturation_concurrency: 8
+    parity_config:
+      rtol: 0.02
+      atol: 0.02
+      reference_hardware: H100-80GB
+      sanity_prompts:
+        - "Solve a multi-step constraint satisfaction problem with step-by-step verification."
+
+  - slug: qwq-32b-tt-blackhole
+    type: royalty
+    engine: tt_metal
+    compute_backend: tt_metal
+    accelerator_family: blackhole
+    cpu_architecture: amd64
+    target_dir: targets/tenstorrent-blackhole-tt_metal
+    status: open
+    targets:
+      - accelerator: Blackhole-p300
+        count: 2
+        performance:
+          # Unbenchmarked target: telemetry-only until first hardware verification
+          batch_size: 1
+          input_tokens: 128
+          output_tokens: 128
+          saturation_concurrency: 8
+      - accelerator: Blackhole-p150
+        count: 4
+        performance:
+          # Unbenchmarked target: telemetry-only until first hardware verification
+          batch_size: 1
+          input_tokens: 128
+          output_tokens: 128
+          saturation_concurrency: 8
+    parity_config:
+      rtol: 0.02
+      atol: 0.02
+      reference_hardware: H100-80GB
+      sanity_prompts:
+        - "Solve a multi-step constraint satisfaction problem with step-by-step verification."

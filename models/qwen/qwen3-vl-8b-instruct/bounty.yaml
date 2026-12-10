@@ -1,16 +1,17 @@
 version: 1
 
 model:
-  name: qwen3-vl-8b-instruct
+  name: Qwen3-VL-8B-Instruct
   weights_uri: Qwen/Qwen3-VL-8B-Instruct
   architecture: Qwen3VLForConditionalGeneration
   hf_model_type: qwen3_vl
   family: qwen
   quantization: none
   parameter_count_b: 8.77
-  max_context_length: 32768
-  minimum_vram_gb: 20
+  max_context_length: 262144
+  minimum_vram_gb: 23
   type: multimodal
+  task: multimodal
 
 bounties:
   - slug: qwen3-vl-8b-instruct-tt-wormhole
@@ -25,12 +26,11 @@ bounties:
       - accelerator: Wormhole-n300
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 16.0
-          max_latency_ms: 85.0
-          max_ttft_ms: 200.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.02
       atol: 0.02
@@ -50,21 +50,19 @@ bounties:
       - accelerator: Blackhole-p100
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 18.0
-          max_latency_ms: 75.0
-          max_ttft_ms: 170.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
       - accelerator: Blackhole-p150
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 20.0
-          max_latency_ms: 70.0
-          max_ttft_ms: 160.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.02
       atol: 0.02

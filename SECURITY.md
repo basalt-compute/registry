@@ -8,7 +8,7 @@ The Basalt Model Registry evaluates community-submitted model bring-up code on r
 
 ### 1. Zero Untrusted Workflow Execution on Pull Requests
 - Contributor PRs (from forks or branches) **never** execute GitHub Actions workflows from PR branches.
-- Verification runs **only** after a Basalt maintainer reviews the diff and posts `/verify` on the PR, which dispatches [`.github/workflows/verify-bounty.yml`](.github/workflows/verify-bounty.yml) strictly on `main` (`workflow_dispatch` with `permissions: contents: read`).
+- Verification runs **only** after a Basalt maintainer reviews the diff and posts `/verify` on the PR. Basalt checks both the commenter's association and live GitHub collaborator permissions (`write`, `maintain`, or `admin`) before dispatching [`.github/workflows/verify-bounty.yml`](.github/workflows/verify-bounty.yml) strictly on `main` (`workflow_dispatch` with `permissions: contents: read`).
 - Authorization is **SHA-pinned**: if the PR branch changes after review, in-flight verification is automatically cancelled and must be re-reviewed.
 
 ### 2. Strict Scope & Speculative Merge Isolation
@@ -17,7 +17,7 @@ The Basalt Model Registry evaluates community-submitted model bring-up code on r
 - [`.github/scripts/prepare_overlay.py`](.github/scripts/prepare_overlay.py) extracts strictly `<target_path>/server/**` while blocking symlinks, hardlinks, `..` traversal, `.git`, `.env*`, and custom `Dockerfile` smuggling, capped at 1,000 files / 64 MiB.
 
 ### 3. Managed Overlay Wrapping & Reserved Variables
-- Contributors cannot submit arbitrary Dockerfiles or unpinned base images. Overlays wrap `@sha256`-digest-pinned approved base images managed on Basalt.
+- Contributors cannot submit arbitrary Dockerfiles or unpinned base images. Overlays wrap `@sha256`-digest-pinned approved base images managed on Basalt, and `pip_packages` entries are restricted on both the server and CI (`prepare_overlay.py`) to a strict PEP 508 name/extras/version allowlist (blocking URLs, VCS specifiers, markers, and pip CLI flags).
 - Reserved control-plane environment variables (`MESH_DEVICE`, `TT_SUPPORTED_DEVICES`, `WEIGHTS_URI`, `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `PORT`, plus `BASALT_*`, `GITHUB_*`, `ACTIONS_*`, `DOCKER_*`, `OCI_*`, `AWS_*`, `GOOGLE_*`) are blocked from `spec.yaml` and stripped again prior to `docker run`.
 
 ### 4. Supply-Chain & Container Runtime Hardening

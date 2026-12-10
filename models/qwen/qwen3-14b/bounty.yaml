@@ -1,16 +1,17 @@
 version: 1
 
 model:
-  name: qwen3-14b
+  name: Qwen3-14B
   weights_uri: Qwen/Qwen3-14B
   architecture: Qwen3ForCausalLM
   hf_model_type: qwen3
   family: qwen
   quantization: none
-  parameter_count_b: 14.80
+  parameter_count_b: 14.77
   max_context_length: 40960
-  minimum_vram_gb: 24
+  minimum_vram_gb: 38
   type: text
+  task: chat
 
 bounties:
   - slug: qwen3-14b-tt-wormhole
@@ -23,23 +24,13 @@ bounties:
     status: open
     targets:
       - accelerator: Wormhole-n300
-        count: 1
-        performance:
-          min_throughput_tokens_per_sec: 12.0
-          max_latency_ms: 100.0
-          max_ttft_ms: 180.0
-          batch_size: 1
-          input_tokens: 512
-          output_tokens: 128
-      - accelerator: Wormhole-n300
         count: 4
         performance:
-          min_throughput_tokens_per_sec: 30.0
-          max_latency_ms: 50.0
-          max_ttft_ms: 110.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.02
       atol: 0.02
@@ -56,33 +47,14 @@ bounties:
     target_dir: targets/tenstorrent-blackhole-tt_metal
     status: open
     targets:
-      - accelerator: Blackhole-p100
-        count: 1
-        performance:
-          min_throughput_tokens_per_sec: 14.0
-          max_latency_ms: 90.0
-          max_ttft_ms: 150.0
-          batch_size: 1
-          input_tokens: 512
-          output_tokens: 128
-      - accelerator: Blackhole-p150
-        count: 1
-        performance:
-          min_throughput_tokens_per_sec: 16.0
-          max_latency_ms: 80.0
-          max_ttft_ms: 140.0
-          batch_size: 1
-          input_tokens: 512
-          output_tokens: 128
       - accelerator: Blackhole-p300
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 28.0
-          max_latency_ms: 50.0
-          max_ttft_ms: 100.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.02
       atol: 0.02

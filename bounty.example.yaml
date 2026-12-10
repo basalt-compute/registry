@@ -6,7 +6,7 @@ version: 1
 
 # Upserts `ConfiguredModel` and populates `Bounty.configured_model` + `Bounty.weights_uri`.
 model:
-  name: llama-3.1-8b-instruct
+  name: Llama-3.1-8B-Instruct
   weights_uri: meta-llama/Llama-3.1-8B-Instruct
   architecture: LlamaForCausalLM        # core.choices.ModelArchitecture
   hf_model_type: llama                  # core.choices.HFModelType
@@ -14,14 +14,16 @@ model:
   quantization: none                    # core.choices.QuantizationMethod
   parameter_count_b: 8.03
   max_context_length: 131072
-  minimum_vram_gb: 16
+  minimum_vram_gb: 21
   type: text                            # core.choices.ModelType
+  task: chat                            # core.choices.ModelTask
 
-# Each entry maps 1:1 to a Django `Bounty` row.
+# Each entry maps 1:1 to a Basalt `Bounty` record (`registry.models.Bounty`).
 bounties:
   - slug: llama-3.1-8b-tt-wormhole
     type: royalty                       # `royalty` | `payout`
-    royalty_percent: 5.00               # optional when type == royalty
+    # Royalty bounties earn the platform-wide flat rate (1% of gross compute spend);
+    # per-YAML `royalty_percent` is deprecated and ignored during sync.
     # reward_usd: 500.00                # required (> 0) when type == payout
     github_issue_number: 12             # GitHub Issue tracking this bounty in basalt-compute/registry
     engine: tt_metal                    # core.choices.InferenceEngine
@@ -31,27 +33,29 @@ bounties:
     target_dir: targets/tenstorrent-wormhole-tt_metal
     status: open                        # `open` | `in_review` | `completed` | `cancelled`
 
-    # Paired per-hardware accelerator, chip count, and performance thresholds.
+    # Paired per-hardware accelerator, chip count, and benchmark configuration.
+    # Omit threshold gates when uncalibrated to run in telemetry-only mode.
     targets:
-      - accelerator: Wormhole-n300      # core.choices.AcceleratorName
+      - accelerator: Wormhole-n300      # core.choices.AcceleratorName (24GB)
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 40.0
-          max_latency_ms: 50.0
-          max_ttft_ms: 120.0
+          # Source: tenstorrent/tt-inference-server@0.26.1 release_model_spec.json (N300 complete: tput_user=20.5, ttft_ms=80.0) * 0.85/1.15 margin
+          min_throughput_tokens_per_sec: 17.4
+          max_latency_ms: 60.0
+          max_ttft_ms: 92.0
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
 
-      - accelerator: Wormhole-n150
+      - accelerator: Wormhole-n150      # 2x 12GB = 24GB
         count: 2
         performance:
-          min_throughput_tokens_per_sec: 30.0
-          max_latency_ms: 70.0
-          max_ttft_ms: 150.0
+          # Unbenchmarked topology: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
 
     parity_config:
       rtol: 0.01

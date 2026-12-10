@@ -26,9 +26,23 @@ Each accelerator backend documents its architecture specifications, memory const
 
 ## Model Bounties & CI Verification
 
-1. **Targeted Bounties:** Open bounties are tracked as GitHub Issues paired with each model's `models/<org>/<model>/bounty.yaml` specification (see [`bounty.example.yaml`](bounty.example.yaml)) defining non-CUDA target hardware, chip counts, numerical parity tolerances, and latency/throughput gates.
+Browse live open bounties at **[basaltcompute.com/bounties](https://www.basaltcompute.com/bounties)** or directly under [`models/`](models/).
+
+1. **Targeted Bounties:** Open bounties are defined in each model's `models/<org>/<model>/bounty.yaml` specification (see [`bounty.example.yaml`](bounty.example.yaml)) specifying non-CUDA target hardware, chip counts, numerical parity tolerances, and single-stream + saturation benchmark configs. Royalty bounties earn the platform-wide flat **1% royalty** on gross compute spend for deployments running the verified image (fixed-fee `payout` bounties specify `reward_usd`).
 2. **Managed Overlay Wrapping:** Contributors submit target-specific configurations and thin serving/patch code under `models/<org>/<model>/targets/<target>/`. Basalt's trusted CI pipeline wraps the submission onto a digest-pinned base inference image rather than accepting arbitrary Dockerfiles.
-3. **Trusted GitHub Actions Verification & Royalties:** Maintainer-triggered `/verify` runs [`.github/workflows/verify-bounty.yml`](.github/workflows/verify-bounty.yml) strictly from `main` at a speculative merge commit, scans overlays with Trivy, executes sanity/parity/throughput checks on isolated non-CUDA hardware runners, reports HMAC-signed results back to Basalt, merges the PR onto `main`, and publishes an immutable `@sha256` digest attributed to the contributor's Basalt Developer account.
+3. **Trusted GitHub Actions Verification & Royalties:** Maintainer-triggered `/verify` (verified against live repository write/maintain/admin permissions) runs [`.github/workflows/verify-bounty.yml`](.github/workflows/verify-bounty.yml) strictly from `main` at a speculative merge commit, scans overlays with Trivy, executes sanity, numerical parity, TPOT/TTFT/throughput, and concurrent saturation (`saturation_concurrency`) checks on isolated non-CUDA hardware runners, reports HMAC-signed results back to Basalt, merges the PR onto `main`, and publishes an immutable `@sha256` digest attributed to the contributor's Basalt Developer account. Unbenchmarked targets run in telemetry-only mode on first hardware verification.
+
+---
+
+## Active Tenstorrent Bounty Catalog
+
+Current open bounties (**26 models / 49 bounties** — **24 Wormhole** and **25 Blackhole**) are audited against `tenstorrent/tt-inference-server@0.26.1` to target real model/silicon gaps (omitting topologies already shipped as `COMPLETE` upstream):
+
+| Category | Count | Models | Target Silicon |
+| :--- | :---: | :--- | :--- |
+| **Chat & Reasoning** | 14 | `Llama-3.1-8B-Instruct`, `Llama-3.2-1B/3B-Instruct`, `Mistral-7B-Instruct-v0.2/v0.3`, `Qwen2.5-7B-Instruct`, `Qwen3-0.6B/1.7B/4B/8B/14B/32B`, `QwQ-32B`, `gpt-oss-20b` (MoE) | Wormhole (`n150`, `n300`, `4× n300` / T3K) & Blackhole (`p100`, `p150`, `p300`, `4× p150`, `2× p300`) |
+| **Multimodal / VLM** | 5 | `gemma-4-31B-it`, `Qwen3-VL-4B/8B-Instruct`, `Qwen3.5-4B/9B` | Wormhole (`n150`, `n300`, `4× n300` / T3K) & Blackhole (`p100`, `p150`) |
+| **Embeddings** | 7 | `BAAI/bge-small/base/large-en-v1.5`, `BAAI/bge-m3`, `Qwen3-Embedding-0.6B/4B/8B` | Wormhole (`n150`, `n300`) & Blackhole (`p100`, `p150`) |
 
 ---
 

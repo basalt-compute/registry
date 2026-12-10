@@ -41,12 +41,14 @@ quantizations:
 
 # Launch overrides mapped 1:1 to `CompatibilityLaunchMetadata` (`ModelImageCompatibility.metadata`).
 # Control plane reserves `MESH_DEVICE`, `TT_SUPPORTED_DEVICES`, `WEIGHTS_URI`, `HF_TOKEN`,
-# `HUGGING_FACE_HUB_TOKEN`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, and `PYTHONPATH`.
+# `HUGGING_FACE_HUB_TOKEN`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`,
+# `PYTHONHOME`, `PORT`, plus `BASALT_*`, `GITHUB_*`, `ACTIONS_*`, `DOCKER_*`, `OCI_*`, `AWS_*`, `GOOGLE_*`.
 supported_devices:
   - N150
   - N300
 env_vars:
   TT_MM_OPT: "1"
 
-# Optional extra PyPI packages layered onto the base image (strictly pinned versions).
+# Optional extra PyPI packages layered onto the base image (strict PEP 508 name/extras/version
+# specifiers only, e.g. `einops==0.8.0`; URLs, VCS specifiers, markers, and pip flags are rejected).
 pip_packages: []

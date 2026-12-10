@@ -7,9 +7,9 @@ import re
 import shlex
 import sys
 import tarfile
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, TypedDict
-import uuid
 
 OVERLAY_INSTALL_ROOT = "/opt/basalt/overlay"
 MAX_EXTRACTED_BYTES = 64 * 1024 * 1024
@@ -18,7 +18,12 @@ MAX_EXTRACTED_FILES = 1000
 _DIGEST_PINNED_IMAGE_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-z]{4,64}$")
 _SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 _OCI_TAG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
-_BLOCKED_PIP_PREFIXES = ("-", "git+", "http://", "https://", "file://", "ssh://")
+_PIP_REQUIREMENT_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+    r"(?:\[[A-Za-z0-9._,-]+\])?"
+    r"(?:\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+_!-]+"
+    r"(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+_!-]+)*)?$"
+)
 _DISALLOWED_SERVER_FILENAMES = frozenset({"dockerfile", ".env"})
 
 
@@ -70,11 +75,26 @@ _BACKEND_DEVICE_FLAGS: dict[str, list[str]] = {
 _TT_DEVICE_TOPOLOGY_MAP: dict[str, str] = {
     "Wormhole-n150": "N150",
     "Wormhole-n300": "N300",
-    "Grayskull-e150": "E150",
     "Blackhole-p100": "P100",
     "Blackhole-p150": "P150",
     "Blackhole-p300": "P300",
 }
+
+_TT_MULTI_DEVICE_TOPOLOGY_MAP: dict[tuple[str, int], str] = {
+    ("Wormhole-n300", 4): "T3K",
+    ("Blackhole-p150", 4): "P150X4",
+    ("Blackhole-p150", 8): "P150X8",
+    ("Blackhole-p300", 2): "P300X2",
+}
+
+
+def resolve_tt_mesh_device(accelerator: str, count: int) -> str | None:
+    """Resolves Tenstorrent `MESH_DEVICE` for single- and multi-card topologies."""
+    if count > 1:
+        multi = _TT_MULTI_DEVICE_TOPOLOGY_MAP.get((accelerator, count))
+        if multi is not None:
+            return multi
+    return _TT_DEVICE_TOPOLOGY_MAP.get(accelerator)
 
 
 def extract_target_server(
@@ -178,9 +198,11 @@ def render_overlay_dockerfile(
         if (
             not pkg
             or any(ch.isspace() for ch in pkg if ch != " ")
-            or pkg.startswith(_BLOCKED_PIP_PREFIXES)
+            or not _PIP_REQUIREMENT_RE.fullmatch(pkg)
         ):
-            raise ValueError(f"Disallowed pip package specification: {pkg!r}")
+            raise ValueError(
+                f"Disallowed pip option, URL/VCS specifier, or marker: {pkg!r}"
+            )
     pip_packages = list(dict.fromkeys(raw_packages))
     default_args = [str(a) for a in plan.get("args") or []]
 
@@ -251,15 +273,18 @@ def build_matrix(plan: dict[str, Any]) -> MatrixOutput:
         count = int(target.get("count", 1))
         default_env: dict[str, str] = {}
         if backend == "tt_metal":
-            mesh_device = _TT_DEVICE_TOPOLOGY_MAP.get(accel)
+            mesh_device = resolve_tt_mesh_device(accel, count)
             if mesh_device:
                 default_env["MESH_DEVICE"] = mesh_device
+        runner_labels = ["self-hosted", backend, accel]
+        if count > 1:
+            runner_labels.append(f"count-{count}")
         include.append(
             {
                 "accelerator": accel,
                 "count": count,
                 "performance_json": json.dumps(target.get("performance") or {}),
-                "runner_labels": ["self-hosted", backend, accel],
+                "runner_labels": runner_labels,
                 "device_flags": " ".join(device_flags),
                 "default_env_json": json.dumps(default_env),
             }

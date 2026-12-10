@@ -1,7 +1,7 @@
 version: 1
 
 model:
-  name: llama-3.2-3b-instruct
+  name: Llama-3.2-3B-Instruct
   weights_uri: meta-llama/Llama-3.2-3B-Instruct
   architecture: LlamaForCausalLM
   hf_model_type: llama
@@ -9,8 +9,9 @@ model:
   quantization: none
   parameter_count_b: 3.21
   max_context_length: 131072
-  minimum_vram_gb: 8
+  minimum_vram_gb: 9
   type: text
+  task: chat
 
 bounties:
   - slug: llama-3.2-3b-instruct-tt-wormhole
@@ -25,21 +26,25 @@ bounties:
       - accelerator: Wormhole-n150
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 25.0
-          max_latency_ms: 50.0
-          max_ttft_ms: 90.0
+          # Source: tenstorrent/tt-inference-server@0.26.1 (N150: tput_user=28.0, ttft_ms=42.0) * 0.85/1.15 margin
+          min_throughput_tokens_per_sec: 23.8
+          max_latency_ms: 45.0
+          max_ttft_ms: 49.0
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
       - accelerator: Wormhole-n300
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 40.0
-          max_latency_ms: 35.0
-          max_ttft_ms: 70.0
+          # Source: tenstorrent/tt-inference-server@0.26.1 (N300: tput_user=54.5, ttft_ms=40.0) * 0.85/1.15 margin
+          min_throughput_tokens_per_sec: 46.3
+          max_latency_ms: 24.0
+          max_ttft_ms: 46.0
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.01
       atol: 0.01
@@ -59,21 +64,19 @@ bounties:
       - accelerator: Blackhole-p100
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 35.0
-          max_latency_ms: 35.0
-          max_ttft_ms: 75.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
       - accelerator: Blackhole-p150
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 40.0
-          max_latency_ms: 30.0
-          max_ttft_ms: 65.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.01
       atol: 0.01

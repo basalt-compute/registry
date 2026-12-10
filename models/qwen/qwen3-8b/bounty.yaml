@@ -1,7 +1,7 @@
 version: 1
 
 model:
-  name: qwen3-8b
+  name: Qwen3-8B
   weights_uri: Qwen/Qwen3-8B
   architecture: Qwen3ForCausalLM
   hf_model_type: qwen3
@@ -9,8 +9,9 @@ model:
   quantization: none
   parameter_count_b: 8.19
   max_context_length: 40960
-  minimum_vram_gb: 16
+  minimum_vram_gb: 21
   type: text
+  task: chat
 
 bounties:
   - slug: qwen3-8b-tt-wormhole
@@ -22,24 +23,17 @@ bounties:
     target_dir: targets/tenstorrent-wormhole-tt_metal
     status: open
     targets:
-      - accelerator: Wormhole-n150
-        count: 1
-        performance:
-          min_throughput_tokens_per_sec: 12.0
-          max_latency_ms: 100.0
-          max_ttft_ms: 160.0
-          batch_size: 1
-          input_tokens: 512
-          output_tokens: 128
       - accelerator: Wormhole-n300
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 22.0
+          # Source: tenstorrent/tt-inference-server@0.26.1 (N300: tput_user=20.5, ttft_ms=84.0) * 0.85/1.15 margin
+          min_throughput_tokens_per_sec: 17.4
           max_latency_ms: 60.0
-          max_ttft_ms: 100.0
+          max_ttft_ms: 97.0
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.01
       atol: 0.01
@@ -59,21 +53,19 @@ bounties:
       - accelerator: Blackhole-p100
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 22.0
-          max_latency_ms: 60.0
-          max_ttft_ms: 110.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
       - accelerator: Blackhole-p150
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 25.0
-          max_latency_ms: 55.0
-          max_ttft_ms: 100.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.01
       atol: 0.01

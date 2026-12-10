@@ -4,15 +4,15 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
-from typing import NotRequired, TypedDict
 import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import NotRequired, TypedDict
 
 RESERVED_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -55,6 +55,7 @@ class CompatibilityMeta(TypedDict, total=False):
 
 class VerificationPlan(TypedDict):
     weights_uri: str
+    model_name: NotRequired[str]
     port: NotRequired[int]
     args: NotRequired[list[str]]
     entrypoint_mode: NotRequired[str]
@@ -108,6 +109,7 @@ def build_docker_run_spec(
     resolved_host_port = allocate_loopback_port() if host_port is None else host_port
     container_port = int(plan.get("port") or 8000)
     weights_uri = str(plan["weights_uri"])
+    model_name = str(plan.get("model_name") or weights_uri.rsplit("/", 1)[-1])
     meta: CompatibilityMeta = plan.get("compatibility_metadata") or {}
 
     env_vars = sanitize_env_vars(
@@ -124,6 +126,7 @@ def build_docker_run_spec(
         raw_args = ["--model", weights_uri]
     resolved_args = [
         arg.replace("{weights_uri}", weights_uri)
+        .replace("{model_name}", model_name)
         .replace("{tensor_parallel_size}", str(target_count))
         .replace("{exposed_port}", str(container_port))
         for arg in raw_args

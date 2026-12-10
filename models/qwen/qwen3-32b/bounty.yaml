@@ -1,16 +1,17 @@
 version: 1
 
 model:
-  name: qwen3-32b
+  name: Qwen3-32B
   weights_uri: Qwen/Qwen3-32B
   architecture: Qwen3ForCausalLM
   hf_model_type: qwen3
   family: qwen
   quantization: none
-  parameter_count_b: 32.80
+  parameter_count_b: 32.76
   max_context_length: 40960
-  minimum_vram_gb: 64
+  minimum_vram_gb: 84
   type: text
+  task: chat
 
 bounties:
   - slug: qwen3-32b-tt-wormhole
@@ -25,12 +26,14 @@ bounties:
       - accelerator: Wormhole-n300
         count: 4
         performance:
-          min_throughput_tokens_per_sec: 20.0
-          max_latency_ms: 70.0
-          max_ttft_ms: 150.0
+          # Source: tenstorrent/tt-inference-server@0.26.1 (T3K: tput_user=20.5, ttft_ms=124.0) * 0.85/1.15 margin
+          min_throughput_tokens_per_sec: 17.4
+          max_latency_ms: 60.0
+          max_ttft_ms: 143.0
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.02
       atol: 0.02
@@ -50,21 +53,22 @@ bounties:
       - accelerator: Blackhole-p300
         count: 2
         performance:
-          min_throughput_tokens_per_sec: 30.0
-          max_latency_ms: 50.0
-          max_ttft_ms: 110.0
+          # Source: tenstorrent/tt-inference-server@0.26.1 (P300X2: tput_user=18.5, ttft_ms=92.0) * 0.85/1.15 margin
+          min_throughput_tokens_per_sec: 15.7
+          max_latency_ms: 65.0
+          max_ttft_ms: 106.0
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
       - accelerator: Blackhole-p150
         count: 4
         performance:
-          min_throughput_tokens_per_sec: 30.0
-          max_latency_ms: 50.0
-          max_ttft_ms: 110.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.02
       atol: 0.02

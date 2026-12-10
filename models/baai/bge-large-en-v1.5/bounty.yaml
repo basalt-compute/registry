@@ -11,6 +11,7 @@ model:
   max_context_length: 512
   minimum_vram_gb: 4
   type: embedding
+  task: embedding
 
 bounties:
   - slug: bge-large-en-v1.5-tt-wormhole
@@ -25,19 +26,17 @@ bounties:
       - accelerator: Wormhole-n150
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 500.0
-          max_latency_ms: 80.0
-          max_ttft_ms: 80.0
-          batch_size: 4
+          # Uncalibrated embedding throughput target: telemetry-only until first hardware verification
+          batch_size: 1
           input_tokens: 128
+          saturation_concurrency: 8
       - accelerator: Wormhole-n300
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 800.0
-          max_latency_ms: 60.0
-          max_ttft_ms: 60.0
-          batch_size: 4
+          # Uncalibrated embedding throughput target: telemetry-only until first hardware verification
+          batch_size: 1
           input_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.01
       atol: 0.01
@@ -57,19 +56,17 @@ bounties:
       - accelerator: Blackhole-p100
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 900.0
-          max_latency_ms: 50.0
-          max_ttft_ms: 50.0
-          batch_size: 4
+          # Unbenchmarked target: telemetry-only until first hardware verification
+          batch_size: 1
           input_tokens: 128
+          saturation_concurrency: 8
       - accelerator: Blackhole-p150
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 1000.0
-          max_latency_ms: 45.0
-          max_ttft_ms: 45.0
-          batch_size: 4
+          # Unbenchmarked target: telemetry-only until first hardware verification
+          batch_size: 1
           input_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.01
       atol: 0.01

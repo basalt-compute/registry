@@ -1,7 +1,7 @@
 version: 1
 
 model:
-  name: mistral-7b-instruct-v0.3
+  name: Mistral-7B-Instruct-v0.3
   weights_uri: mistralai/Mistral-7B-Instruct-v0.3
   architecture: MistralForCausalLM
   hf_model_type: mistral
@@ -9,8 +9,9 @@ model:
   quantization: none
   parameter_count_b: 7.25
   max_context_length: 32768
-  minimum_vram_gb: 16
+  minimum_vram_gb: 19
   type: text
+  task: chat
 
 bounties:
   - slug: mistral-7b-instruct-v0.3-tt-blackhole
@@ -25,21 +26,19 @@ bounties:
       - accelerator: Blackhole-p100
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 22.0
-          max_latency_ms: 60.0
-          max_ttft_ms: 110.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
       - accelerator: Blackhole-p150
         count: 1
         performance:
-          min_throughput_tokens_per_sec: 25.0
-          max_latency_ms: 55.0
-          max_ttft_ms: 100.0
+          # Unbenchmarked target: telemetry-only until first hardware verification
           batch_size: 1
-          input_tokens: 512
+          input_tokens: 128
           output_tokens: 128
+          saturation_concurrency: 8
     parity_config:
       rtol: 0.01
       atol: 0.01

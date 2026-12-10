@@ -4,15 +4,16 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
 import http.client
 import json
 import math
-from pathlib import Path
 import sys
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 
@@ -25,6 +26,10 @@ class CheckOutcome:
     latency_ms: float
     ttft_ms: float
     throughput_tokens_per_sec: float
+    saturation_concurrency: int | None = None
+    saturation_throughput_tokens_per_sec: float | None = None
+    saturation_p95_latency_ms: float | None = None
+    saturation_p95_ttft_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,10 @@ class VerificationResult:
     latency_ms: float
     ttft_ms: float
     throughput_tokens_per_sec: float
+    saturation_concurrency: int | None = None
+    saturation_throughput_tokens_per_sec: float | None = None
+    saturation_p95_latency_ms: float | None = None
+    saturation_p95_ttft_ms: float | None = None
 
 
 def _http_json(
@@ -273,11 +282,14 @@ def measure_stream(
                             ttft = (time.perf_counter() - start) * 1000.0
                         chunks += 1
             elapsed = (time.perf_counter() - start) * 1000.0
-            return (
-                elapsed,
-                elapsed if ttft is None else ttft,
-                max(1, reported or chunks),
+            ttft_val = elapsed if ttft is None else ttft
+            tok_count = max(1, reported or chunks)
+            tpot_ms = (
+                max(0.0, (elapsed - ttft_val) / (tok_count - 1))
+                if tok_count > 1
+                else elapsed
             )
+            return tpot_ms, ttft_val, tok_count
         finally:
             conn.close()
     raise RuntimeError("No OpenAI inference endpoint exposed.")
@@ -294,12 +306,18 @@ def measure_embedding(
     return elapsed, elapsed, max(1, toks)
 
 
+def _percentile(values: list[float], pct: float) -> float:
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, math.ceil(pct * len(ordered)) - 1))
+    return round(ordered[idx], 3)
+
+
 def _run_benchmark_batches(
     fn: Callable[[], tuple[float, float, int]],
     *,
     batch_size: int,
     num_runs: int,
-) -> tuple[float, float, float]:
+) -> tuple[float, float, float, float, float]:
     latencies: list[float] = []
     ttfts: list[float] = []
     total_tokens = 0
@@ -319,8 +337,24 @@ def _run_benchmark_batches(
     return (
         round(sum(latencies) / len(latencies), 3),
         round(sum(ttfts) / len(ttfts), 3),
+        _percentile(latencies, 0.95),
+        _percentile(ttfts, 0.95),
         round(total_tokens / max(total_wall, 1e-6), 3),
     )
+
+
+def _run_optional_saturation(
+    fn: Callable[[], tuple[float, float, int]],
+    perf_cfg: dict[str, Any],
+) -> tuple[int | None, float | None, float | None, float | None]:
+    raw_conc = perf_cfg.get("saturation_concurrency")
+    if raw_conc is None:
+        return None, None, None, None
+    concurrency = max(1, int(raw_conc))
+    _, _, p95_lat, p95_ttft, sat_tps = _run_benchmark_batches(
+        fn, batch_size=concurrency, num_runs=2
+    )
+    return concurrency, sat_tps, p95_lat, p95_ttft
 
 
 def verify_generative(
@@ -377,10 +411,14 @@ def verify_generative(
     if perf_cfg.get("warmup", True):
         measure_stream(endpoint, model_id, bench_prompt, min(16, output_tokens))
 
-    lat_ms, ttft_ms, tps = _run_benchmark_batches(
-        lambda: measure_stream(endpoint, model_id, bench_prompt, output_tokens),
-        batch_size=batch_size,
-        num_runs=num_runs,
+    def _stream_once() -> tuple[float, float, int]:
+        return measure_stream(endpoint, model_id, bench_prompt, output_tokens)
+
+    lat_ms, ttft_ms, _, _, tps = _run_benchmark_batches(
+        _stream_once, batch_size=batch_size, num_runs=num_runs
+    )
+    sat_conc, sat_tps, sat_p95_lat, sat_p95_ttft = _run_optional_saturation(
+        _stream_once, perf_cfg
     )
     return CheckOutcome(
         sanity_passed=sanity_passed,
@@ -390,6 +428,10 @@ def verify_generative(
         latency_ms=lat_ms,
         ttft_ms=ttft_ms,
         throughput_tokens_per_sec=tps,
+        saturation_concurrency=sat_conc,
+        saturation_throughput_tokens_per_sec=sat_tps,
+        saturation_p95_latency_ms=sat_p95_lat,
+        saturation_p95_ttft_ms=sat_p95_ttft,
     )
 
 
@@ -442,10 +484,14 @@ def verify_embeddings(
     if perf_cfg.get("warmup", True):
         measure_embedding(endpoint, model_id, bench_prompt)
 
-    lat_ms, ttft_ms, tps = _run_benchmark_batches(
-        lambda: measure_embedding(endpoint, model_id, bench_prompt),
-        batch_size=batch_size,
-        num_runs=num_runs,
+    def _embed_once() -> tuple[float, float, int]:
+        return measure_embedding(endpoint, model_id, bench_prompt)
+
+    lat_ms, ttft_ms, _, _, tps = _run_benchmark_batches(
+        _embed_once, batch_size=batch_size, num_runs=num_runs
+    )
+    sat_conc, sat_tps, sat_p95_lat, sat_p95_ttft = _run_optional_saturation(
+        _embed_once, perf_cfg
     )
     return CheckOutcome(
         sanity_passed=sanity_passed,
@@ -455,6 +501,10 @@ def verify_embeddings(
         latency_ms=lat_ms,
         ttft_ms=ttft_ms,
         throughput_tokens_per_sec=tps,
+        saturation_concurrency=sat_conc,
+        saturation_throughput_tokens_per_sec=sat_tps,
+        saturation_p95_latency_ms=sat_p95_lat,
+        saturation_p95_ttft_ms=sat_p95_ttft,
     )
 
 
@@ -522,30 +572,41 @@ def main() -> None:
         latency_ms=outcome.latency_ms,
         ttft_ms=outcome.ttft_ms,
         throughput_tokens_per_sec=outcome.throughput_tokens_per_sec,
+        saturation_concurrency=outcome.saturation_concurrency,
+        saturation_throughput_tokens_per_sec=(
+            outcome.saturation_throughput_tokens_per_sec
+        ),
+        saturation_p95_latency_ms=outcome.saturation_p95_latency_ms,
+        saturation_p95_ttft_ms=outcome.saturation_p95_ttft_ms,
     )
     args.out_file.parent.mkdir(parents=True, exist_ok=True)
     args.out_file.write_text(
         json.dumps(asdict(result), allow_nan=False), encoding="utf-8"
     )
 
-    min_tps = perf_cfg.get("min_throughput_tokens_per_sec")
-    max_lat = perf_cfg.get("max_latency_ms")
-    max_ttft = perf_cfg.get("max_ttft_ms")
     if not (outcome.sanity_passed and outcome.parity_passed):
         print("Sanity or parity check failed.", file=sys.stderr)
         sys.exit(1)
-    if min_tps is not None and outcome.throughput_tokens_per_sec < float(min_tps):
-        print(
-            f"Throughput {outcome.throughput_tokens_per_sec} < minimum {min_tps}.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    if max_lat is not None and outcome.latency_ms > float(max_lat):
-        print(f"Latency {outcome.latency_ms} > max {max_lat}.", file=sys.stderr)
-        sys.exit(1)
-    if max_ttft is not None and outcome.ttft_ms > float(max_ttft):
-        print(f"TTFT {outcome.ttft_ms} > max {max_ttft}.", file=sys.stderr)
-        sys.exit(1)
+
+    min_checks = (
+        ("Throughput", outcome.throughput_tokens_per_sec, perf_cfg.get("min_throughput_tokens_per_sec")),
+        ("Saturation throughput", outcome.saturation_throughput_tokens_per_sec, perf_cfg.get("min_saturation_throughput_tokens_per_sec")),
+    )
+    for label, observed, threshold in min_checks:
+        if threshold is not None and (observed is None or observed < float(threshold)):
+            print(f"{label} {observed} < minimum {threshold}.", file=sys.stderr)
+            sys.exit(1)
+
+    max_checks = (
+        ("Latency", outcome.latency_ms, perf_cfg.get("max_latency_ms")),
+        ("TTFT", outcome.ttft_ms, perf_cfg.get("max_ttft_ms")),
+        ("Saturation p95 latency", outcome.saturation_p95_latency_ms, perf_cfg.get("max_saturation_latency_ms")),
+        ("Saturation p95 TTFT", outcome.saturation_p95_ttft_ms, perf_cfg.get("max_saturation_ttft_ms")),
+    )
+    for label, observed, threshold in max_checks:
+        if threshold is not None and (observed is None or observed > float(threshold)):
+            print(f"{label} {observed} > max {threshold}.", file=sys.stderr)
+            sys.exit(1)
 
 
 if __name__ == "__main__":
